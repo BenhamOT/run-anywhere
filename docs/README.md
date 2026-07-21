@@ -1,0 +1,21 @@
+# Internal package docs
+
+One file per package under `internal/`, describing what the package does,
+its public surface, and the invariants it upholds. The flow of a
+`runanywhere run` invocation touches them in this order:
+
+| Package | Role |
+| --- | --- |
+| [fetch](fetch.md) | GitHub URL → local repo dir (tarball, no git) |
+| [manifest](manifest.md) | `runanywhere.md` → validated `Manifest` struct |
+| [genmanifest](genmanifest.md) | Repo without a manifest → drafted `runanywhere.md` via the Claude API |
+| [plan](plan.md) | `Manifest` → deterministic execution `Plan` |
+| [preflight](preflight.md) | `Plan` → human-readable approval screen |
+| [secrets](secrets.md) | Per-app secret storage in the OS keychain |
+| [sandbox](sandbox.md) | The isolation-backend interface every platform implements |
+| [sandbox/vz](sandbox-vz.md) | The macOS backend: a Linux VM on Virtualization.framework |
+| [sandbox/sandboxtest](sandbox-sandboxtest.md) | In-memory fake backend for tests |
+| [orchestrator](orchestrator.md) | Executes a `Plan` against any backend |
+
+`cmd/runanywhere` wires these together; it holds only CLI concerns
+(argument parsing, prompts, exit codes).

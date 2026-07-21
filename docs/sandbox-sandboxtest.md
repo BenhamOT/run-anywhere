@@ -1,0 +1,30 @@
+# internal/sandbox/sandboxtest — the in-memory fake backend
+
+An in-memory `sandbox.Backend` for testing the orchestrator (and
+anything else above the sandbox seam) without a real isolation layer —
+no VM, no entitlements, runs in plain `go test` everywhere including CI.
+
+## Surface
+
+`New()` returns a `*Backend` that records every call so tests can assert
+on the exact sequence of sandbox operations performed:
+
+- `Created []sandbox.Spec` — every spec passed to `Create`, letting
+  tests verify env injection, data mounts, and network policy exactly as
+  a real backend would receive them.
+- `Execs []sandbox.Command` — every command executed, in order, with its
+  `AllowRegistries` flag — this is how the "registries during install
+  only" invariant is asserted.
+- `Closed int` — teardown count.
+- `ExecResults map[string]int` — maps a command's shell string to the
+  exit code the fake should return; unlisted commands exit 0. Used to
+  simulate failing install/run steps.
+
+`ForwardPort` returns `127.0.0.1:<guestPort>` so URL-rewrite logic can
+be tested end to end.
+
+## Role
+
+This fake is why build-order steps 2–3 (manifest, plan, orchestrator,
+secrets wiring) stay fully unit-tested while only the vz backend needs
+the codesigned-binary `selftest` path.

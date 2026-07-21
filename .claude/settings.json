@@ -1,0 +1,16 @@
+{
+  "hooks": {
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"$CLAUDE_PROJECT_DIR\"/.claude/hooks/remind-claude-md.sh",
+            "timeout": 10,
+            "statusMessage": "Checking CLAUDE.md is up to date"
+          }
+        ]
+      }
+    ]
+  }
+}
