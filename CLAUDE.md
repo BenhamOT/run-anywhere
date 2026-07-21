@@ -2,30 +2,23 @@
 
 ## What this project is
 
-An open source tool that makes it trivial to run someone else's app locally. The user pastes a GitHub URL; RunAnywhere clones the repo, builds it in an ephemeral sandboxed environment on the user's own machine, and runs it — no toolchain knowledge required.
+An open source tool that runs someone else's repo safely on your own machine. Point it at a GitHub URL or a local dir; it builds the app in an ephemeral VM sandbox with deny-by-default network egress and no host filesystem access beyond a declared data folder, then runs it — no toolchain knowledge required.
 
-**Motivation:** AI assistants have made it easy for anyone to write an app, but sharing it is still hard. The gap between "code exists on GitHub" and "my non-technical friend can run it" is huge. RunAnywhere closes that gap.
+**One-line pitch:** "the sandbox you run untrusted repos in — a GitHub URL in, a running app out, nothing else on your machine touched."
 
-**One-line pitch:** "npx-for-anything — paste a GitHub URL, get a running app, no setup."
+**Motivation:** AI assistants made it trivial to produce code and no easier to trust it. There is now far more code worth running than there is code worth trusting, and no local tool closes that gap without asking the user to install a container stack first.
 
-**Hard constraint that shapes everything:** the end user installs NOTHING except RunAnywhere itself. No Docker, no WSL2 pre-install, no runtimes. RunAnywhere must bundle or bootstrap its own isolation layer on every platform.
+**Hard constraint that shapes everything:** the user installs NOTHING except RunAnywhere itself. No Docker, no WSL2 pre-install, no runtimes. RunAnywhere must bundle or bootstrap its own isolation layer on every platform. This is the one thing nothing else in the space does, so it is non-negotiable — and it is hardest to honour on Windows, which is exactly where the risk sits.
 
-## Core decisions (settled — don't relitigate without discussion)
+### Two users, in priority order
 
-1. **Language: Go.** Rationale: the project is a cross-platform virtualization orchestrator, and the entire relevant ecosystem is Go — vfkit and Lima (macOS Virtualization.framework), hcsshim/WSL2 plumbing (Windows), containerd/nerdctl (in-guest tooling). Go gives us these as importable libraries and same-language reference implementations; Go also produces the single static binary our distribution story requires, and has the larger infra-contributor pool.
+1. **The wedge — someone with a coding agent that was told "clone this repo and run it."** Today that happens unsandboxed, on a laptop, with real credentials in the environment. There is no good local answer: the funded competition (E2B, Daytona, Modal, Cloudflare Dynamic Workers) is cloud-first and billed per second. Local-first + zero-install + declarative egress + keychain-scoped secrets is unoccupied ground. This user also solves our distribution problem — their agent installs RunAnywhere because its operator said so, instead of a stranger being asked to trust an unfamiliar binary.
 
-2. **Local-first execution.** The ephemeral environment lives on the user's machine, not in the cloud. Free to run, no hosting/billing/abuse burden, strong privacy story.
+2. **The demo — a non-technical person handed a GitHub URL by a friend who vibe-coded something.** Real, and still the v1 acceptance test (see the reference app below), but not the wedge. For a plain web app, "deploy it and send a link" makes the recipient install *nothing at all*, and one-command deploys to Cloudflare/Vercel keep getting cheaper. We only clearly win where hosting is wrong: the user spends their own API key, the data is private and local, the app touches local files or hardware, it must work offline, or the author refuses an ongoing hosting bill and the liability attached to it.
 
-3. **Embedded isolation, per platform** (consequence of the nothing-else-to-install constraint — we do NOT merely detect Docker):
-   - **macOS**: lightweight Linux VM via Apple Virtualization.framework, using vfkit/Lima-style machinery bundled in the app.
-   - **Windows**: WSL2 driven programmatically (scripted enablement if absent); hcsshim where needed. Ships after macOS/Linux.
-   - **Linux**: rootless — user namespaces + bubblewrap or embedded runc-level machinery; a VM is not required.
-   - **Future tier, not v1**: Wasm/WASI via Wasmtime — true zero-bootstrap sandbox with capability-based security; blocked today because arbitrary repos (native deps, full POSIX assumptions) can't yet run under WASI. Design the sandbox backend as a clean interface so backends are interchangeable and a Wasm tier can slot in later without a rewrite.
-   - If a container runtime (Docker/Podman/OrbStack) is already present, we MAY use it as an optimization, but it is never required.
+**What this means for design decisions:** the pre-flight approval screen and the deny-by-default egress policy are the product, not safety hygiene bolted onto a convenience tool. Convenience is the axis where a hosted link beats us; containment and legibility are the axis where nothing else competes. When a feature trades a legible security story for a smoother install, the security story wins.
 
-4. **Manifest-first, LLM-fallback.** Repos may include a `runanywhere.md` manifest. Design goal: most builds succeed *deterministically* from the manifest with no LLM call. The LLM agent is the fallback layer — build-failure recovery, gap-filling, repos with no manifest (infer from README + inspection). Manifest optional so the tool works on existing repos with zero adoption effort.
-
-5. **LLM access model:** keyless when the manifest suffices; keyless too for manifest *generation* when an external AI assistant is driving RunAnywhere (`generate --print-prompt` emits the drafting instructions for it — no API call from us); BYO API key for the in-process generation/agent path; local models via Ollama supported. No hosted proxy (avoids accounts/costs for us).
+It also means the keyless `generate` design (below) is the shape of the product rather than a concession to not having an API budget: the agent is a primary user, so handing it the drafting work and validating what it writes through the same parser and planner as `run` is correct on the merits. The same seam is where build-failure recovery plugs in.
 
 ## The v1 manifest (`runanywhere.md`)
 
@@ -39,8 +32,6 @@ Structured sections in a markdown file — prose-friendly for authors, determini
 - **run / open** — the serve command and the URL to open (v1 targets web apps: build, serve, forward port, open browser tab).
 
 **Parked for v2** (design the format so these add without breaking v1 files): `services` (compose-style sidecars, e.g. a vector DB — will run inside the guest via bundled nerdctl/podman, invisible to the user) and expensive-step annotations (e.g. "first use downloads a ~2GB model") for honest warnings/progress.
-
-**Adoption on-ramp:** RunAnywhere should be able to *generate* a draft manifest by reading a repo (README, lockfiles, etc.) so authors only review it. Vibe-coders never write it by hand.
 
 ### Reference example (the canonical v1 test app)
 
@@ -70,6 +61,10 @@ v1 is done when a non-technical user can paste that repo's URL and end up with t
 
 ## Security posture
 
+This is the headline feature, not a footnote — see "Two users" above. A user
+who wanted convenience alone has cheaper options; the reason to reach for
+RunAnywhere is that it will run code you have not read.
+
 - Untrusted code + LLM-assembled build steps = treat every `runanywhere.md` as a potential prompt-injection vector against the fallback agent.
 - Strict, legible sandbox policy: no host filesystem access except the declared data folder; install-time network limited to package registries; runtime network deny-by-default except the manifest allowlist.
 - **Pre-flight approval screen** before anything runs — a human-readable summary ("This app wants: Python 3.12, your ANTHROPIC_API_KEY, network access to api.anthropic.com, a data folder") with a single approve step. This is the primary defense against malicious manifests and doubles as cost transparency (the user's own API key gets spent).
@@ -79,8 +74,9 @@ v1 is done when a non-technical user can paste that repo's URL and end up with t
 
 - Platforms: macOS + Linux first; Windows after.
 - Web apps only — build, serve, open browser tab.
-- Deterministic manifest path; LLM fallback for recovery and manifest-less repos.
+- Deterministic manifest path; rely on the users LLM to generate the manifest file for manifest-less repos.
 - Strict sandbox + pre-flight approval.
+- Usable end-to-end by an agent, not only a human at a TTY: every command has to be drivable non-interactively, fail with an error an agent can act on, and never require a decision the agent cannot make on the operator's behalf. Approval is the deliberate exception — it stays human.
 - Dependency/layer caching across runs; prebuilt guest base images for common stacks (Python/uv, Node, static). Honest progress UX ("Installing Python… step 2 of 5") — silent multi-minute builds feel broken.
 
 ## Build order and current status (updated 2026-07-20)
@@ -104,24 +100,26 @@ per-package source of truth — keep it current alongside this summary.
    the CLI (`run`, `validate`, `generate`, `selftest`, `version`).
 4. ⬜ The Linux backend (fastest to iterate on; CI-friendly) — and its secret
    store (`internal/secrets` currently has a darwin keychain impl + stub).
-5. 🟡 Manifest generation from repo inspection is **done**
-   (`internal/genmanifest` + the `generate` CLI command, 2026-07-20;
-   keyless path added 2026-07-21): README/CLAUDE.md + dependency files
-   become a drafting prompt via one shared spec, reached two ways.
-   `generate --print-prompt` is **keyless** — `genmanifest.Prompt`
-   emits the format spec + repo context for an external AI assistant
-   (Claude Code, Codex, a local model) already driving RunAnywhere to
-   complete, with no LLM call from us; it points the agent at the
-   resolved repo dir for both the write and the follow-up `run` (never
-   the URL — `fetch.Download` wipes the cache dir on re-fetch). Plain
-   `generate` calls the Claude API (`anthropic-sdk-go`, BYO
-   `ANTHROPIC_API_KEY`) and feeds validation errors back for up to 3
-   attempts. Either way drafts are validated through the same
-   parser/planner as `run`. `run` on a manifest-less repo auto-emits the
-   keyless drafting prompt itself (so an assistant driving `run` can
-   write the manifest inline and re-run), falling back to a plain error
-   when the repo has no docs to infer from. The LLM fallback *agent*
-   (build-failure recovery during `run`) is still ⬜.
+   Worth more than its position suggests: the wedge user's agent is often
+   running on Linux or in CI, so this is the platform that serves the
+   primary user, not just the easy one.
+5. 🟡 Manifest generation from repo inspection is **done** and keyless
+   (`internal/genmanifest` + the `generate` CLI command, 2026-07-20; the
+   in-process Claude API path — `Completer`/`Generate`/`claude.go` and the
+   `anthropic-sdk-go` dependency — was removed 2026-07-21, leaving the
+   keyless path as the only one). README/CLAUDE.md + dependency files
+   become a drafting prompt from a shared format spec: `genmanifest.Prompt`
+   emits the spec + repo context for an external AI assistant (Claude Code,
+   Codex, a local model) already driving RunAnywhere to complete, with no
+   LLM call or API key from us. It points the agent at the resolved repo
+   dir for both the write and the follow-up `run` (never the URL —
+   `fetch.Download` wipes the cache dir on re-fetch). The agent-written
+   draft is validated through the same parser/planner as `run`. `run` on a
+   manifest-less repo auto-emits the same drafting prompt itself (so an
+   assistant driving `run` can write the manifest inline and re-run),
+   falling back to a plain error when the repo has no docs to infer from.
+   The LLM fallback *agent* (build-failure recovery during `run`) is
+   still ⬜.
 6. ⬜ Windows backend; then v2 features (services, expensive-step
    annotations, Wasm tier exploration).
 
@@ -129,6 +127,34 @@ Known gaps within the done steps: install-phase egress is still unrestricted
 (registry allowlist not yet enforced), and firewall IPs are pinned at apply
 time (CDN rotation mid-run gets blocked). See the README for debugging notes
 on the vz backend.
+
+### Positioning risks to keep in view
+
+Not blockers, but they should inform what gets built next. Revisit when a
+step completes.
+
+- **Windows carries the whole thesis.** "Installs nothing" is the claim
+  nothing else can match, and Windows is where the non-technical population
+  actually is — yet Hyper-V is absent on Home edition and WSL2 costs a
+  reboot. If the constraint cannot be honoured there, the pitch narrows to
+  developers on Unix. Worth a throwaway spike well before step 6 rather
+  than discovering it at step 6.
+- **The long tail of builds is what kills tools in this genre.** Vagrant
+  did exactly "clone a repo, run one command, get the app running," was
+  everywhere for four years, and died to the maintenance cost of arbitrary
+  environments. The deterministic manifest plus an LLM recovery agent is
+  the right mitigation, but the recovery agent is the last unbuilt piece
+  and it decides whether this works on repo #500 or only on the reference
+  app.
+- **The isolation primitive is commoditising underneath us.** Apple's
+  `container` reached 1.0 in June 2026 doing VM-per-workload on
+  Virtualization.framework, and microsandbox does local microVMs via
+  libkrun. Neither is a competitor (both want OCI images and target
+  developers), but `internal/sandbox/vz` should stay behind the
+  `sandbox.Backend` seam precisely so it can be swapped if maintaining our
+  own boot path stops paying for itself.
+- **Name collision.** `runanywhere.ai` and the `RunanywhereAI` GitHub org
+  are an active on-device-AI SDK company. Resolve before any public launch.
 
 ## Codebase guide
 
@@ -143,13 +169,11 @@ on the vz backend.
    (`manifest.Filename`) into the `Manifest` struct. Manifest-less repos
    error cleanly, pointing the user at `runanywhere generate` —
    `internal/genmanifest` drafts a manifest from README/CLAUDE.md +
-   dependency files. `generate --print-prompt` (keyless) emits the
-   drafting prompt via `genmanifest.Prompt` for an external AI assistant
-   to complete; plain `generate` calls the Claude API (BYO
-   `ANTHROPIC_API_KEY`, official Go SDK, `claude-opus-4-8`) via the
-   `Completer` seam (fake in tests; Ollama can slot in later). Both
-   validate through the same parser/planner before the manifest is used.
-   `run` itself auto-emits the keyless prompt when the repo has no
+   dependency files. `generate` is keyless: `genmanifest.Prompt` emits the
+   drafting prompt (format spec + repo context) for an external AI
+   assistant to complete; RunAnywhere makes no API call. The agent-written
+   draft validates through the same parser/planner before the manifest is
+   used. `run` itself auto-emits the same prompt when the repo has no
    manifest, so the assistant driving it can draft one inline and re-run.
 3. `internal/plan` — `plan.Build` turns a validated manifest into a `Plan`:
    toolchain bootstrap steps + env (per package manager — only `uv` so
@@ -221,6 +245,6 @@ invariants change.
 
 - Never introduce a runtime dependency (Python, Node, etc.) in the orchestrator itself — single static Go binary, always.
 - Prefer boring, auditable dependencies; this tool asks users to trust it with code execution.
-- Judge every feature against the target user: someone who cannot set up a dev environment.
+- Judge every feature against both users: an agent driving the CLI on an operator's behalf, and someone who cannot set up a dev environment. A feature that serves neither is out of scope; when they conflict, the agent path wins on ergonomics and the human path wins on anything involving approval.
 - Build with `scripts/build.sh`, not bare `go build` — the binary must be codesigned with the virtualization entitlement (`build/vz.entitlements`) or the vz backend won't start.
 - A Stop hook (`.claude/hooks/remind-claude-md.sh`) blocks the end of a Claude session once when source files are newer than CLAUDE.md. Update the stale sections (this status list, the README Status section); if nothing is stale, `command touch CLAUDE.md` to clear the check (always use the `command` prefix: this machine's zsh profile defines a `touch` function that SSHes to a remote host).

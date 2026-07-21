@@ -1,5 +1,6 @@
-// Command runanywhere is the single-binary orchestrator: paste a GitHub
-// URL, get a running app in an isolated sandbox, no setup.
+// Command runanywhere is the single-binary orchestrator: point it at a
+// GitHub URL and the repo builds and runs in an ephemeral VM sandbox with
+// deny-by-default egress, approved once by a human before anything executes.
 package main
 
 import (
@@ -33,27 +34,31 @@ func init() {
 	sandbox.Register("darwin", vz.New)
 }
 
-const usage = `runanywhere — paste a GitHub URL, get a running app, no setup.
+const usage = `runanywhere — run an untrusted repo in a local sandbox.
+
+Builds and serves a GitHub repo in an ephemeral VM on this machine: no host
+filesystem access beyond the manifest's data folder, network denied by
+default except the hosts it declares, secrets from the OS keychain injected
+as env vars only. Nothing runs before you approve the pre-flight summary.
 
 Usage:
   runanywhere run <github-url | local-dir>   fetch, approve, and run an app
   runanywhere validate <dir | manifest.md>   check a runanywhere.md manifest
   runanywhere generate <github-url | local-dir>
-                                             draft a runanywhere.md from the repo's
-                                             README/CLAUDE.md. With --print-prompt,
-                                             emit instructions for a local AI assistant
-                                             (keyless); otherwise call the Claude API
-                                             (needs ANTHROPIC_API_KEY)
+                                             emit keyless manifest-drafting instructions
+                                             for a local AI assistant (Claude Code, Codex,
+                                             a local model) to write a runanywhere.md from
+                                             the repo's README/CLAUDE.md — no API key
   runanywhere selftest                       boot a sandbox VM and run a command in it
   runanywhere version
 
 Flags for run:
-  --yes    skip the pre-flight approval prompt (for scripting)
+  --yes    approve without showing the pre-flight prompt. The sandbox and
+           egress policy still apply, but you give up the one step that
+           tells you what the app asked for. For scripting only.
 
 Flags for generate:
-  --force         overwrite an existing runanywhere.md
-  --print-prompt  print manifest-drafting instructions for an external AI
-                  assistant and exit — no API key, no LLM call by RunAnywhere
+  --force  overwrite an existing runanywhere.md
 `
 
 func main() {
@@ -324,19 +329,21 @@ func cmdValidate(args []string) error {
 	return nil
 }
 
-// cmdGenerate drafts a runanywhere.md for a repo without one, writes it to
-// the repo dir, and previews the approval screen. The draft is validated
-// with the same parser and planner `run` uses before it is written; the
-// author still reviews it, and `run` still shows the pre-flight screen.
+// cmdGenerate emits keyless manifest-drafting instructions for a repo that
+// has no runanywhere.md: the exact v1 format spec plus the repo's own docs
+// and dependency files, for an external AI assistant (Claude Code, Codex, a
+// local model) already driving RunAnywhere to complete into a manifest.
+// RunAnywhere makes no API call and writes nothing itself — the assistant
+// writes the manifest to the repo dir and re-runs. That draft is validated
+// by the normal parser/planner on the next `run` and gated by pre-flight.
 func cmdGenerate(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("generate", flag.ExitOnError)
 	force := fs.Bool("force", false, "overwrite an existing runanywhere.md")
-	printPrompt := fs.Bool("print-prompt", false, "emit generation instructions for an external AI assistant instead of calling an API (keyless)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 	if fs.NArg() != 1 {
-		return fmt.Errorf("usage: runanywhere generate [--force] [--print-prompt] <github-url | local-dir>")
+		return fmt.Errorf("usage: runanywhere generate [--force] <github-url | local-dir>")
 	}
 	target := fs.Arg(0)
 
@@ -348,43 +355,12 @@ func cmdGenerate(ctx context.Context, args []string) error {
 	if _, err := os.Stat(dest); err == nil && !*force {
 		return fmt.Errorf("%s already exists (use --force to overwrite, or `runanywhere validate` to check it)", dest)
 	}
-
-	if *printPrompt {
-		return printGeneratePrompt(repoDir, dest)
-	}
-
-	completer, err := genmanifest.NewClaudeCompleter()
-	if err != nil {
-		return err
-	}
-	fmt.Println("Reading the repo and drafting a manifest…")
-	text, err := genmanifest.Generate(ctx, repoDir, completer)
-	if err != nil {
-		return err
-	}
-	if err := os.WriteFile(dest, []byte(text), 0o644); err != nil {
-		return err
-	}
-
-	fmt.Printf("\nWrote %s:\n\n%s\n", dest, text)
-	m, err := manifest.ParseFile(dest)
-	if err != nil {
-		return err
-	}
-	p, err := plan.Build(m)
-	if err != nil {
-		return err
-	}
-	fmt.Println("If approved, running it would look like this:")
-	fmt.Println()
-	fmt.Print(preflight.Render(p))
-	fmt.Printf("\nReview the draft, then: runanywhere run %s\n", target)
-	return nil
+	return printGeneratePrompt(repoDir, dest)
 }
 
 // runWithoutManifest handles `run` on a repo that has no runanywhere.md.
 // Rather than only erroring, it auto-emits the keyless drafting prompt to
-// stdout — the identical block `generate --print-prompt` produces — so an AI
+// stdout — the identical block `generate` produces — so an AI
 // assistant driving `run` can write the manifest inline (into the resolved
 // repo dir the block names) and re-run, with no API key and no LLM call from
 // RunAnywhere. It still exits non-zero: the app did not start. When the repo

@@ -1,15 +1,35 @@
 # RunAnywhere
 
-Paste a GitHub URL, get a running app, no setup. RunAnywhere clones a repo,
-builds it in an ephemeral sandbox on your own machine, and opens it in your
-browser — the only thing you install is RunAnywhere itself.
+Run someone else's repo safely on your own machine. Point RunAnywhere at a
+GitHub URL; it builds the app in an ephemeral VM sandbox with
+deny-by-default network egress and no host filesystem access beyond a
+declared data folder, then opens it in your browser — the only thing you
+install is RunAnywhere itself. No Docker, no WSL2, no runtimes.
+
+Two users, in priority order:
+
+- **You have a coding agent that was told "clone this repo and run it."**
+  Today that runs unsandboxed on your laptop with your real credentials in
+  the environment. RunAnywhere gives it a local, zero-install VM to do that
+  in, with an egress allowlist and per-app keychain secrets. Comparable
+  sandboxes — E2B, Daytona, Modal — are cloud-first and billed per second.
+  Every command here is drivable non-interactively, so the agent can run
+  the whole flow and only the approval step stops for a human.
+- **Someone sent you a GitHub URL and you are not a developer.** Paste it,
+  read a one-screen summary of what the app wants (runtime, secrets,
+  network, data folder), approve once, and it opens in your browser.
+
+Both paths go through the same two gates: a human-readable pre-flight
+approval screen, and a sandbox that starts with nothing allowed.
 
 See [CLAUDE.md](CLAUDE.md) for the full project brief, settled design
 decisions, and the v1 manifest format.
 
 ## Status
 
-Early scaffold. Working today:
+Working end-to-end on macOS for repos that carry a manifest — fetch,
+approve, build, serve, open — with the containment story enforced rather
+than promised. Per-package detail:
 
 - **Manifest** (`internal/manifest`) — parser + validation for
   `runanywhere.md`, verified against the canonical reference app.
@@ -46,18 +66,15 @@ Early scaffold. Working today:
   allowlist, forward the port, tear down cleanly.
 - **Manifest generation** (`internal/genmanifest`) — `runanywhere
   generate` drafts a `runanywhere.md` for a repo that doesn't have one
-  from its README.md/CLAUDE.md, dependency files, and file tree. Two
-  paths share the same format spec and context collection:
-  `generate --print-prompt` is **keyless** — RunAnywhere emits the
-  drafting instructions for an external AI assistant (Claude Code, Codex,
-  a local model) that is already driving it, and does no LLM work itself;
-  plain `generate` calls the Claude API with your own `ANTHROPIC_API_KEY`
-  (official Go SDK, no hosted proxy) and feeds validation errors back for
-  up to three attempts. Either way the result is a reviewable draft,
-  validated through the same parser and planner `run` uses, and running
-  it still goes through the pre-flight approval screen. `run` on a repo
-  with no manifest auto-emits the keyless drafting prompt itself, so an
-  assistant driving `run` can write the manifest inline and re-run.
+  from its README.md/CLAUDE.md, dependency files, and file tree. It is
+  **keyless**: RunAnywhere emits the drafting instructions and repo
+  context for an external AI assistant (Claude Code, Codex, a local
+  model) already driving it and does no LLM work itself — the assistant
+  writes the manifest. The result is a reviewable draft, validated
+  through the same parser and planner `run` uses, and running it still
+  goes through the pre-flight approval screen. `run` on a repo with no
+  manifest auto-emits the same drafting prompt itself, so an assistant
+  driving `run` can write the manifest inline and re-run.
 - **CLI** (`cmd/runanywhere`) — `run`, `validate`, `generate`, `version`.
 
 Per-package documentation lives in [`docs/`](docs/README.md).
@@ -82,13 +99,9 @@ for build-failure recovery, Windows.
 ./runanywhere run https://github.com/owner/repo
 
 # Draft a runanywhere.md for a repo that doesn't have one.
-# Keyless: print instructions for a local AI assistant to complete —
+# Keyless: prints instructions for a local AI assistant to complete —
 # RunAnywhere makes no API call. The assistant writes the manifest to the
 # repo dir the output names, then runs it from that local path.
-./runanywhere generate --print-prompt https://github.com/owner/repo
-
-# Or draft it directly with your own Claude API key
-export ANTHROPIC_API_KEY=sk-ant-...
 ./runanywhere generate https://github.com/owner/repo
 ```
 
@@ -115,5 +128,9 @@ Debugging the macOS backend:
   with `RUNANYWHERE_DEBUG_KEEP` if it recurs.
 
 Conventions: single static Go binary, stdlib-only unless a dependency is
-boring and auditable, and every feature judged against a user who cannot
-set up a dev environment.
+boring and auditable, and every feature judged against both users — an
+agent driving the CLI on an operator's behalf, and a human who cannot set
+up a dev environment. Containment beats convenience wherever the two pull
+against each other: anything that blurs what the sandbox will and won't
+allow is the wrong trade, because running unread code is the whole reason
+to reach for this.

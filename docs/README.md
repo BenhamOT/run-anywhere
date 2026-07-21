@@ -8,7 +8,7 @@ its public surface, and the invariants it upholds. The flow of a
 | --- | --- |
 | [fetch](fetch.md) | GitHub URL → local repo dir (tarball, no git) |
 | [manifest](manifest.md) | `runanywhere.md` → validated `Manifest` struct |
-| [genmanifest](genmanifest.md) | Repo without a manifest → drafted `runanywhere.md` via the Claude API |
+| [genmanifest](genmanifest.md) | Repo without a manifest → keyless drafting prompt for an external AI assistant |
 | [plan](plan.md) | `Manifest` → deterministic execution `Plan` |
 | [preflight](preflight.md) | `Plan` → human-readable approval screen |
 | [secrets](secrets.md) | Per-app secret storage in the OS keychain |
