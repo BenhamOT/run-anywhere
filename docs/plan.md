@@ -10,6 +10,18 @@ what the user approves is literally what executes.
 - `Build(*manifest.Manifest) (*Plan, error)` — the manifest must already
   be validated; `Build` only fails on conditions validation can't see
   (currently: a port that can't be determined from the open URL).
+- `Digest(repoDir string, *Plan) string` — sha256 over the canonical JSON
+  of `{repo_dir, plan}`, the fingerprint behind out-of-band approval:
+  `runanywhere plan` reports it, a human approves the rendered summary in
+  the agent's conversation, and `run --approved=<digest>` recomputes it
+  and refuses to start on any drift. It binds the resolved repo dir so
+  approving one checkout can't authorize another.
+
+`Plan` (and the `manifest.Runtime`/`manifest.Secret`/
+`sandbox.NetworkPolicy` types it embeds) carries explicit JSON tags:
+`runanywhere plan --json` emits the struct verbatim, so the tag names are
+a public API and feed the digest — renaming one invalidates outstanding
+approvals and breaks agent consumers.
 
 ## The Plan struct
 

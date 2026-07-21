@@ -62,13 +62,14 @@ type Mount struct {
 	GuestPath string
 }
 
-// NetworkPolicy is deny-by-default egress control.
+// NetworkPolicy is deny-by-default egress control. The JSON tags are a
+// public API (emitted by `runanywhere plan --json`); rename with care.
 type NetworkPolicy struct {
 	// AllowRegistries permits well-known package registries; set only
 	// during install steps.
-	AllowRegistries bool
+	AllowRegistries bool `json:"allow_registries"`
 	// AllowHosts is the manifest's runtime allowlist of hostnames.
-	AllowHosts []string
+	AllowHosts []string `json:"allow_hosts,omitempty"`
 }
 
 // Command is one command to run inside an instance.

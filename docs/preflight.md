@@ -30,5 +30,13 @@ approves is what runs; if a new capability is added to `Plan`, it must
 also be surfaced here.
 
 `runanywhere validate` and `runanywhere generate` reuse `Render` to
-preview the screen without booting anything; `run` shows it and asks for
-confirmation (skippable with `--yes` for scripting).
+preview the screen without booting anything. `runanywhere plan` embeds
+the exact `Render` output as the `summary` field of its JSON so an agent
+relays this screen verbatim to the human — the JSON is the same facts,
+never a second definition of them. `run` shows the screen and asks for
+confirmation on a real TTY; the only non-interactive path is
+`--approved=<digest>` after a human saw the summary out-of-band (the
+former `--yes` flag is gone — approval is the product, not friction).
+
+Session approval (`sandbox preflight`/`start`) has its own renderer,
+`session.Spec.Render`, documented in [session.md](session.md).

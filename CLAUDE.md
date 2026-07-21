@@ -153,8 +153,6 @@ step completes.
   developers), but `internal/sandbox/vz` should stay behind the
   `sandbox.Backend` seam precisely so it can be swapped if maintaining our
   own boot path stops paying for itself.
-- **Name collision.** `runanywhere.ai` and the `RunanywhereAI` GitHub org
-  are an active on-device-AI SDK company. Resolve before any public launch.
 
 ## Codebase guide
 
@@ -178,7 +176,7 @@ step completes.
 3. `internal/plan` — `plan.Build` turns a validated manifest into a `Plan`:
    toolchain bootstrap steps + env (per package manager — only `uv` so
    far), install steps, run commands, network policy, and the port parsed
-   from the open URL. Deterministic; no LLM on this path, ever.
+   from the open URL. Deterministic; no LLM on this path.
 4. `internal/preflight` — `Render(plan)` is the approval screen; the user
    confirms before anything executes.
 5. `internal/secrets` — per-app keychain lookup, hidden-input prompt for
@@ -195,6 +193,22 @@ step completes.
    forwards the port and leaves the last run command in the foreground as
    the server under the manifest's egress allowlist. `WaitReady` polls TCP
    on the forwarded port; `Close` tears down (data mounts survive).
+
+Approval has two forms, same facts: the interactive TTY prompt, or the
+agent path — `runanywhere plan [--json]` emits the summary + a plan
+digest (`plan.Digest`, sha256 over repo dir + canonical plan JSON), a
+human approves in the agent's conversation, and `run --approved=<digest>
+<resolved-dir>` recomputes and refuses on drift. `confirm` hard-fails on
+non-TTY stdin; there is no approval-skipping flag.
+
+Alongside the `run` flow, two packages serve agents directly (see
+docs/session.md, docs/mcpserver.md):
+`internal/session` (persistent sandbox sessions — `runanywhere sandbox
+preflight/start/exec/logs/list/stop`, a detached daemon per session
+holding the VM behind a unix-socket JSON protocol, policy fixed at
+digest-checked approval and never widened by an exec) and
+`internal/mcpserver` (`runanywhere mcp`, the session surface as MCP
+tools over stdio, digest enforced server-side).
 
 ### The macOS backend (`internal/sandbox/vz`)
 

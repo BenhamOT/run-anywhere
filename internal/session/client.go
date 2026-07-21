@@ -1,0 +1,152 @@
+package session
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"os"
+	"strings"
+	"time"
+)
+
+// ErrNotRunning means the session's daemon is gone (never started, crashed,
+// or already stopped). Stale state dirs are cleaned up via Stop.
+var ErrNotRunning = errors.New("session is not running")
+
+func dial(root, name string) (net.Conn, error) {
+	conn, err := net.DialTimeout("unix", SocketPath(root, name), 3*time.Second)
+	if err != nil {
+		return nil, fmt.Errorf("%w (%v)", ErrNotRunning, err)
+	}
+	return conn, nil
+}
+
+// Ping asks the daemon for its current state, proving it is alive.
+func Ping(root, name string) (*State, error) {
+	conn, err := dial(root, name)
+	if err != nil {
+		return nil, err
+	}
+	defer conn.Close()
+	conn.SetDeadline(time.Now().Add(5 * time.Second))
+	if err := json.NewEncoder(conn).Encode(request{Op: "ping"}); err != nil {
+		return nil, err
+	}
+	var f frame
+	if err := json.NewDecoder(conn).Decode(&f); err != nil {
+		return nil, err
+	}
+	if !f.OK || f.State == nil {
+		return nil, fmt.Errorf("session %s: bad ping reply", name)
+	}
+	return f.State, nil
+}
+
+// Exec runs one shell command in the session, streaming output to stdout
+// and stderr, and returns the command's exit code. The session's approved
+// policy applies; nothing about an Exec can widen it.
+func Exec(ctx context.Context, root, name, shell string, stdout, stderr io.Writer) (int, error) {
+	conn, err := dial(root, name)
+	if err != nil {
+		return -1, err
+	}
+	defer conn.Close()
+	// Closing the connection on ctx cancel makes the daemon kill the
+	// guest command, so a Ctrl-C'd exec doesn't keep running unseen.
+	done := make(chan struct{})
+	defer close(done)
+	go func() {
+		select {
+		case <-ctx.Done():
+			conn.Close()
+		case <-done:
+		}
+	}()
+
+	if err := json.NewEncoder(conn).Encode(request{Op: "exec", Shell: shell}); err != nil {
+		return -1, err
+	}
+	dec := json.NewDecoder(conn)
+	for {
+		var f frame
+		if err := dec.Decode(&f); err != nil {
+			if ctx.Err() != nil {
+				return -1, ctx.Err()
+			}
+			return -1, fmt.Errorf("session %s: connection lost mid-exec: %w", name, err)
+		}
+		switch {
+		case f.Stream == "stderr":
+			stderr.Write(f.Data)
+		case f.Stream == "stdout":
+			stdout.Write(f.Data)
+		case f.Done:
+			if f.Error != "" {
+				return f.Exit, errors.New(f.Error)
+			}
+			return f.Exit, nil
+		}
+	}
+}
+
+// Stop asks a running daemon to shut down and waits for it to finish
+// tearing the VM down (its state dir disappears). Stale sessions — dead
+// daemon, leftover dir — are cleaned up directly.
+func Stop(ctx context.Context, root, name string) error {
+	st, err := LoadState(root, name)
+	if errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("no session named %q", name)
+	}
+
+	alive := err == nil && st.Alive()
+	if alive {
+		conn, dialErr := dial(root, name)
+		if dialErr == nil {
+			conn.SetDeadline(time.Now().Add(10 * time.Second))
+			json.NewEncoder(conn).Encode(request{Op: "stop"})
+			var f frame
+			json.NewDecoder(conn).Decode(&f)
+			conn.Close()
+		}
+		// Wait for the daemon to remove its dir (VM teardown included).
+		deadline := time.Now().Add(2 * time.Minute)
+		for time.Now().Before(deadline) {
+			if _, err := os.Stat(Dir(root, name)); errors.Is(err, os.ErrNotExist) {
+				return nil
+			}
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(500 * time.Millisecond):
+			}
+		}
+		return fmt.Errorf("session %s did not stop in time; its state dir remains at %s", name, Dir(root, name))
+	}
+
+	// Dead daemon: nothing to talk to, just clean up the claim.
+	return Remove(root, name)
+}
+
+// Logs returns up to n trailing lines of the session log (n <= 0 means
+// everything). The log holds boot progress plus every exec's transcript.
+func Logs(root, name string, n int) (string, error) {
+	b, err := os.ReadFile(LogPath(root, name))
+	if errors.Is(err, os.ErrNotExist) {
+		return "", fmt.Errorf("no session named %q", name)
+	}
+	if err != nil {
+		return "", err
+	}
+	s := string(b)
+	if n <= 0 {
+		return s, nil
+	}
+	lines := strings.Split(strings.TrimRight(s, "\n"), "\n")
+	if len(lines) > n {
+		lines = lines[len(lines)-n:]
+	}
+	return strings.Join(lines, "\n") + "\n", nil
+}

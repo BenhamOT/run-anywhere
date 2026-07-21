@@ -1,0 +1,165 @@
+package mcpserver
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"strings"
+	"testing"
+)
+
+// harness runs a Server over in-memory pipes and lets tests do JSON-RPC
+// round-trips.
+type harness struct {
+	t   *testing.T
+	in  *io.PipeWriter
+	dec *json.Decoder
+}
+
+func newHarness(t *testing.T) *harness {
+	t.Helper()
+	inR, inW := io.Pipe()
+	outR, outW := io.Pipe()
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		New("test").Serve(ctx, inR, outW)
+		close(done)
+	}()
+	t.Cleanup(func() {
+		cancel()
+		inW.Close()
+		<-done
+	})
+	return &harness{t: t, in: inW, dec: json.NewDecoder(outR)}
+}
+
+func (h *harness) call(id int, method string, params any) map[string]any {
+	h.t.Helper()
+	msg := map[string]any{"jsonrpc": "2.0", "id": id, "method": method}
+	if params != nil {
+		msg["params"] = params
+	}
+	b, _ := json.Marshal(msg)
+	if _, err := h.in.Write(append(b, '\n')); err != nil {
+		h.t.Fatal(err)
+	}
+	var resp map[string]any
+	if err := h.dec.Decode(&resp); err != nil {
+		h.t.Fatal(err)
+	}
+	return resp
+}
+
+func resultText(t *testing.T, resp map[string]any) (string, bool) {
+	t.Helper()
+	res, ok := resp["result"].(map[string]any)
+	if !ok {
+		t.Fatalf("no result in %v", resp)
+	}
+	content := res["content"].([]any)
+	text := content[0].(map[string]any)["text"].(string)
+	isErr, _ := res["isError"].(bool)
+	return text, isErr
+}
+
+func TestInitializeAndToolsList(t *testing.T) {
+	h := newHarness(t)
+
+	resp := h.call(1, "initialize", map[string]any{"protocolVersion": "2025-06-18"})
+	res := resp["result"].(map[string]any)
+	if res["protocolVersion"] != "2025-06-18" {
+		t.Errorf("protocolVersion = %v", res["protocolVersion"])
+	}
+	if res["serverInfo"].(map[string]any)["name"] != "runanywhere" {
+		t.Errorf("serverInfo = %v", res["serverInfo"])
+	}
+
+	resp = h.call(2, "tools/list", nil)
+	tools := resp["result"].(map[string]any)["tools"].([]any)
+	want := map[string]bool{
+		"preflight": false, "sandbox_start": false, "sandbox_exec": false,
+		"sandbox_logs": false, "sandbox_list": false, "sandbox_stop": false,
+	}
+	for _, tl := range tools {
+		want[tl.(map[string]any)["name"].(string)] = true
+	}
+	for name, seen := range want {
+		if !seen {
+			t.Errorf("tool %q missing from tools/list", name)
+		}
+	}
+}
+
+func TestPreflightReturnsSummaryAndDigest(t *testing.T) {
+	t.Setenv("RUNANYWHERE_SESSION_ROOT", t.TempDir())
+	h := newHarness(t)
+
+	dir := t.TempDir()
+	text, isErr := resultText(t, h.call(1, "tools/call", map[string]any{
+		"name": "preflight",
+		"arguments": map[string]any{
+			"repo_dir":    dir,
+			"allow_hosts": []string{"api.anthropic.com"},
+		},
+	}))
+	if isErr {
+		t.Fatalf("preflight errored: %s", text)
+	}
+	for _, want := range []string{"api.anthropic.com", "sha256:", "Approval digest", dir} {
+		if !strings.Contains(text, want) {
+			t.Errorf("preflight result missing %q:\n%s", want, text)
+		}
+	}
+}
+
+func TestStartRejectsWrongDigest(t *testing.T) {
+	t.Setenv("RUNANYWHERE_SESSION_ROOT", t.TempDir())
+	h := newHarness(t)
+
+	text, isErr := resultText(t, h.call(1, "tools/call", map[string]any{
+		"name": "sandbox_start",
+		"arguments": map[string]any{
+			"repo_dir": t.TempDir(),
+			"approved": "sha256:not-what-the-human-saw",
+		},
+	}))
+	if !isErr {
+		t.Fatalf("start with a stale digest must fail, got: %s", text)
+	}
+	if !strings.Contains(text, "digest") {
+		t.Errorf("error should explain the digest mismatch: %s", text)
+	}
+}
+
+func TestListEmptyAndUnknownTool(t *testing.T) {
+	t.Setenv("RUNANYWHERE_SESSION_ROOT", t.TempDir())
+	h := newHarness(t)
+
+	text, isErr := resultText(t, h.call(1, "tools/call", map[string]any{
+		"name": "sandbox_list", "arguments": map[string]any{},
+	}))
+	if isErr || !strings.Contains(text, "No sandbox sessions") {
+		t.Errorf("sandbox_list = %q (isError=%v)", text, isErr)
+	}
+
+	resp := h.call(2, "tools/call", map[string]any{"name": "nope", "arguments": map[string]any{}})
+	if resp["error"] == nil {
+		t.Errorf("unknown tool should be a protocol error, got %v", resp)
+	}
+}
+
+func TestNotificationsGetNoReply(t *testing.T) {
+	h := newHarness(t)
+	// A notification (no id) must produce no response; the next real
+	// request's reply must be the next thing on the wire.
+	b, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "method": "notifications/initialized"})
+	if _, err := h.in.Write(append(b, '\n')); err != nil {
+		t.Fatal(err)
+	}
+	resp := h.call(7, "ping", nil)
+	if fmt.Sprint(resp["id"]) != "7" {
+		t.Errorf("expected reply to ping (id 7), got %v", resp)
+	}
+}

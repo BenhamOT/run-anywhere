@@ -43,6 +43,15 @@ as env vars only. Nothing runs before you approve the pre-flight summary.
 
 Usage:
   runanywhere run <github-url | local-dir>   fetch, approve, and run an app
+  runanywhere plan <github-url | local-dir>  resolve + validate and print the
+                                             pre-flight summary and approval
+                                             digest without booting anything
+                                             (--json for agents)
+  runanywhere sandbox <subcommand>           persistent sandbox sessions: boot a
+                                             VM once, exec in it repeatedly
+                                             (see "runanywhere sandbox help")
+  runanywhere mcp                            serve the sandbox tools over MCP
+                                             (stdio) for Claude Desktop et al.
   runanywhere validate <dir | manifest.md>   check a runanywhere.md manifest
   runanywhere generate <github-url | local-dir>
                                              emit keyless manifest-drafting instructions
@@ -53,12 +62,18 @@ Usage:
   runanywhere version
 
 Flags for run:
-  --yes    approve without showing the pre-flight prompt. The sandbox and
-           egress policy still apply, but you give up the one step that
-           tells you what the app asked for. For scripting only.
+  --approved=DIGEST   the digest from "runanywhere plan", standing in for the
+                      interactive prompt after a human approved the summary
+                      out-of-band. Must be paired with the resolved local dir
+                      "plan" reported, never a URL: approval binds to that
+                      exact checkout. Refused if the plan has since changed.
 
 Flags for generate:
   --force  overwrite an existing runanywhere.md
+
+Approval is deliberate: there is no flag that skips it. Interactive runs
+prompt on a real terminal; agents use plan → human approves in chat →
+run --approved.
 `
 
 func main() {
@@ -73,6 +88,14 @@ func main() {
 	switch os.Args[1] {
 	case "run":
 		err = cmdRun(ctx, os.Args[2:])
+	case "plan":
+		err = cmdPlan(ctx, os.Args[2:])
+	case "sandbox":
+		err = cmdSandbox(ctx, os.Args[2:])
+	case "sandbox-daemon":
+		err = cmdSandboxDaemon(ctx, os.Args[2:])
+	case "mcp":
+		err = cmdMCP(ctx)
 	case "validate":
 		err = cmdValidate(os.Args[2:])
 	case "generate":
@@ -90,6 +113,12 @@ func main() {
 		os.Exit(2)
 	}
 	if err != nil {
+		// A guest command's exit status passes through verbatim so
+		// `sandbox exec` is scriptable.
+		var ec exitCodeError
+		if errors.As(err, &ec) {
+			os.Exit(ec.code)
+		}
 		fmt.Fprintln(os.Stderr, "error:", err)
 		os.Exit(1)
 	}
@@ -97,14 +126,23 @@ func main() {
 
 func cmdRun(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("run", flag.ExitOnError)
-	yes := fs.Bool("yes", false, "skip the approval prompt")
+	approved := fs.String("approved", "", "plan digest a human already approved (from `runanywhere plan`)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 	if fs.NArg() != 1 {
-		return fmt.Errorf("usage: runanywhere run <github-url | local-dir>")
+		return fmt.Errorf("usage: runanywhere run [--approved=DIGEST] <github-url | local-dir>")
 	}
 	target := fs.Arg(0)
+
+	// Approval binds to the exact checkout the plan was computed from.
+	// A URL would be re-fetched — and fetch.Download wipes the cache dir,
+	// so the code could differ from what the human saw. Refuse it.
+	if *approved != "" {
+		if fi, err := os.Stat(target); err != nil || !fi.IsDir() {
+			return fmt.Errorf("--approved needs the resolved local dir that `runanywhere plan` reported, not %q — approval is bound to that exact checkout", target)
+		}
+	}
 
 	repoDir, appID, err := resolveSource(ctx, target)
 	if err != nil {
@@ -129,7 +167,14 @@ func cmdRun(ctx context.Context, args []string) error {
 	fmt.Println()
 	fmt.Print(preflight.Render(p))
 	fmt.Println()
-	if !*yes {
+	if *approved != "" {
+		// The digest gate: approval covers the plan that was actually
+		// shown. Any drift in the manifest since then fails closed.
+		if digest := plan.Digest(repoDir, p); *approved != digest {
+			return fmt.Errorf("the plan for %s no longer matches the approved digest (approved %s, current %s) — the manifest changed since it was reviewed; run `runanywhere plan %s` and approve again", repoDir, *approved, digest, repoDir)
+		}
+		fmt.Println("Pre-approved via plan digest.")
+	} else {
 		ok, err := confirm("Approve and run? [y/N] ")
 		if err != nil {
 			return err
@@ -140,7 +185,7 @@ func cmdRun(ctx context.Context, args []string) error {
 		}
 	}
 
-	secretValues, err := collectSecrets(p, appID, secrets.NewStore())
+	secretValues, err := collectSecrets(p, appID, secrets.NewStore(), *approved != "")
 	if err != nil {
 		return err
 	}
@@ -438,7 +483,9 @@ func resolveSource(ctx context.Context, target string) (repoDir, appID string, e
 		return "", "", err
 	}
 	repoDir = filepath.Join(cache, "runanywhere", "src", src.Owner+"-"+src.Repo)
-	fmt.Printf("Fetching %s…\n", src)
+	// Progress goes to stderr: `plan --json` shares this path and its
+	// stdout must stay parseable.
+	fmt.Fprintf(os.Stderr, "Fetching %s…\n", src)
 	if err := fetch.Download(ctx, src, repoDir); err != nil {
 		return "", "", err
 	}
@@ -454,7 +501,16 @@ func appDataDir(appID string) (string, error) {
 	return filepath.Join(home, "RunAnywhere", appID), nil
 }
 
+// confirm is the human approval gate. It requires a real terminal:
+// piped input is not consent, and an agent driving this binary must move
+// approval into its own conversation via `plan` + `run --approved` rather
+// than answering the prompt itself.
 func confirm(prompt string) (bool, error) {
+	if !term.IsTerminal(int(os.Stdin.Fd())) {
+		return false, fmt.Errorf("approval needs an interactive terminal, and stdin is not one.\n" +
+			"If an AI agent is driving this: run `runanywhere plan <target> --json`, show the\n" +
+			"summary to the human, and once they approve re-run with --approved=<digest>")
+	}
 	fmt.Print(prompt)
 	line, err := bufio.NewReader(os.Stdin).ReadString('\n')
 	if err != nil {
@@ -468,12 +524,32 @@ func confirm(prompt string) (bool, error) {
 // then a terminal prompt (hidden input on a TTY) for anything missing.
 // Newly entered values are saved to the keychain so each key is typed
 // once per app; values are only ever injected into the sandbox env.
-func collectSecrets(p *plan.Plan, appID string, store secrets.Store) (map[string]string, error) {
+//
+// In the pre-approved (agent-driven) path there is no human at stdin, so
+// the process environment stands in for the prompt: the human already
+// approved handing this app the named secret, and env is how an operator
+// hands a value to a non-interactive process without disk or argv.
+// Env-sourced values are not saved to the keychain.
+func collectSecrets(p *plan.Plan, appID string, store secrets.Store, preapproved bool) (map[string]string, error) {
+	interactive := term.IsTerminal(int(os.Stdin.Fd()))
 	values := map[string]string{}
 	for _, s := range p.Secrets {
 		if v, err := store.Get(appID, s.Name); err == nil {
 			fmt.Printf("Using saved %s from the keychain.\n", s.Name)
 			values[s.Name] = v
+			continue
+		}
+		if preapproved {
+			if v := os.Getenv(s.Name); v != "" {
+				fmt.Printf("Using %s from the environment.\n", s.Name)
+				values[s.Name] = v
+				continue
+			}
+		}
+		if !interactive {
+			if s.Required {
+				return nil, fmt.Errorf("no value for required secret %s: not in the keychain for %s, and stdin is not a terminal to prompt on — export %s before running, or run `runanywhere run` once interactively to store it", s.Name, appID, s.Name)
+			}
 			continue
 		}
 		req := "required"

@@ -75,7 +75,46 @@ than promised. Per-package detail:
   goes through the pre-flight approval screen. `run` on a repo with no
   manifest auto-emits the same drafting prompt itself, so an assistant
   driving `run` can write the manifest inline and re-run.
-- **CLI** (`cmd/runanywhere`) — `run`, `validate`, `generate`, `version`.
+- **Agent-first approval** (`runanywhere plan` + `run --approved`) — the
+  human gate moved to where the human actually is. `plan [--json]`
+  resolves, validates, and plans a target without booting anything and
+  reports the pre-flight facts, the resolved repo dir, and a **plan
+  digest** (sha256 over the canonical plan JSON). An agent shows the
+  summary in its own conversation, the human approves there, and
+  `run --approved=<digest> <dir>` recomputes the digest and refuses to
+  start if the plan changed since it was shown. Approval binds to the
+  resolved dir, never a URL (re-fetching could swap the code under an
+  approval). The interactive prompt now requires a real TTY — piped
+  input is not consent — and the old `--yes` escape hatch is gone.
+- **Sandbox sessions** (`internal/session`, `runanywhere sandbox …`) —
+  boot a VM once, exec in it repeatedly: `preflight`, `start`, `exec`,
+  `logs`, `list`, `stop`. A detached daemon (hidden `sandbox-daemon`
+  command, spawned per session) holds the VM across CLI invocations and
+  serves a JSON-over-unix-socket protocol from the session's state dir.
+  The isolation policy — egress allowlist, registry access, forwarded
+  ports, secret names, extra env — is declared at `start`, shown on the
+  same digest-checked approval flow as `run`, and can never be widened
+  by an individual `exec`. Lifecycle: idle timeout (default 30 min)
+  shuts the VM down; a crashed daemon leaves a state dir that `list`
+  reports as dead and `stop` reaps. Secret values reach the daemon via
+  its process environment only (never disk, never argv). Boot ~11 s
+  when the base image is cached; each `exec` ~0.1 s.
+- **MCP server** (`internal/mcpserver`, `runanywhere mcp`) — the session
+  surface over the Model Context Protocol (stdio), for Claude Desktop
+  and any other MCP client: `preflight`, `sandbox_start`,
+  `sandbox_exec`, `sandbox_logs`, `sandbox_list`, `sandbox_stop`. Same
+  approval contract: `preflight` returns the human-readable summary plus
+  the digest as a tool result, and `sandbox_start` refuses without a
+  matching digest. Hand-rolled newline-delimited JSON-RPC 2.0 — no new
+  dependencies.
+- **Claude Code skill**
+  (`.claude/skills/run-untrusted-repo/SKILL.md`) — teaches an agent
+  *when* to reach for RunAnywhere ("clone and run this", "does this
+  repo work") and encodes the plan → human approval → `run --approved`
+  flow, with the sandbox as the default rather than `pip install` on
+  the host.
+- **CLI** (`cmd/runanywhere`) — `run`, `plan`, `sandbox`, `mcp`,
+  `validate`, `generate`, `version`.
 
 Per-package documentation lives in [`docs/`](docs/README.md).
 
@@ -103,6 +142,20 @@ for build-failure recovery, Windows.
 # RunAnywhere makes no API call. The assistant writes the manifest to the
 # repo dir the output names, then runs it from that local path.
 ./runanywhere generate https://github.com/owner/repo
+
+# Agent flow: plan (no boot), have a human approve the summary, then run
+# non-interactively with the digest — against the resolved dir, not the URL.
+./runanywhere plan --json https://github.com/owner/repo
+./runanywhere run --approved=sha256:… /path/plan/reported
+
+# Persistent session: boot once, exec repeatedly (build/test/retry loops)
+./runanywhere sandbox preflight ./repo --registries --json
+./runanywhere sandbox start ./repo --registries --approved=sha256:…
+./runanywhere sandbox exec work -- pytest -q
+./runanywhere sandbox stop work
+
+# Serve the session tools to Claude Desktop & other MCP clients
+./runanywhere mcp
 ```
 
 ## Development

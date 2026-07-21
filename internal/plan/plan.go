@@ -14,33 +14,35 @@ import (
 )
 
 // Plan is everything the orchestrator needs to build, run, and expose an app.
+// The JSON tags are a public API — `runanywhere plan --json` emits this
+// struct for agents to consume — so rename them with care.
 type Plan struct {
-	AppName string
-	Runtime manifest.Runtime
+	AppName string           `json:"app_name"`
+	Runtime manifest.Runtime `json:"runtime"`
 
 	// ToolchainSteps bootstrap the language toolchain inside a fresh
 	// sandbox (e.g. install uv), before InstallSteps, with registry
 	// network access. Derived deterministically from the runtime entry.
-	ToolchainSteps []string
+	ToolchainSteps []string `json:"toolchain_steps,omitempty"`
 	// ToolchainEnv is set for every command in the sandbox. Used to
 	// keep toolchain state (venvs, caches) on the guest's own disk
 	// instead of the shared repo mount, where heavy small-file IO is
 	// slow and has proven flaky under Apple's virtio-fs.
-	ToolchainEnv map[string]string
+	ToolchainEnv map[string]string `json:"toolchain_env,omitempty"`
 	// InstallSteps run with registry network access, in order.
-	InstallSteps []string
+	InstallSteps []string `json:"install_steps,omitempty"`
 	// RunCommands run with the runtime network policy; the last one is
 	// the foreground server.
-	RunCommands []string
+	RunCommands []string `json:"run_commands"`
 
-	Secrets  []manifest.Secret
-	DataDirs []string
-	Network  sandbox.NetworkPolicy
+	Secrets  []manifest.Secret     `json:"secrets,omitempty"`
+	DataDirs []string              `json:"data_dirs,omitempty"`
+	Network  sandbox.NetworkPolicy `json:"network"`
 
 	// OpenURL is opened in the user's browser once Port is reachable.
-	OpenURL string
+	OpenURL string `json:"open_url"`
 	// Port is the guest port the app serves on, extracted from OpenURL.
-	Port int
+	Port int `json:"port"`
 }
 
 // Build derives a Plan from a manifest. The manifest must already be

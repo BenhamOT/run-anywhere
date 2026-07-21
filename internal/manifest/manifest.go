@@ -28,24 +28,26 @@ type Manifest struct {
 	OpenURL string
 }
 
-// Runtime describes the language toolchain the app needs.
+// Runtime describes the language toolchain the app needs. The JSON tags
+// are a public API (emitted by `runanywhere plan --json`); rename with care.
 type Runtime struct {
 	// Raw is the unparsed value, kept for display and diagnostics.
-	Raw string
+	Raw string `json:"raw"`
 	// Language is lowercased, e.g. "python", "node".
-	Language string
+	Language string `json:"language"`
 	// Version is as written, e.g. "3.12". May be empty.
-	Version string
+	Version string `json:"version,omitempty"`
 	// Manager is the package manager from "managed with X". May be empty.
-	Manager string
+	Manager string `json:"manager,omitempty"`
 }
 
 // Secret is a named environment variable the app needs. Values are never
 // stored in the manifest — RunAnywhere prompts the user and keeps them in
-// the OS keychain.
+// the OS keychain. The JSON tags are a public API (emitted by
+// `runanywhere plan --json`); rename with care.
 type Secret struct {
-	Name string
+	Name string `json:"name"`
 	// Required defaults to true when the manifest doesn't say.
-	Required    bool
-	Description string
+	Required    bool   `json:"required"`
+	Description string `json:"description,omitempty"`
 }

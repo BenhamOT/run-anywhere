@@ -17,5 +17,14 @@ its public surface, and the invariants it upholds. The flow of a
 | [sandbox/sandboxtest](sandbox-sandboxtest.md) | In-memory fake backend for tests |
 | [orchestrator](orchestrator.md) | Executes a `Plan` against any backend |
 
+Two packages serve the agent-integration surface
+([AGENT-INTEGRATION.md](../AGENT-INTEGRATION.md)) rather than the `run`
+flow:
+
+| Package | Role |
+| --- | --- |
+| [session](session.md) | Persistent sandbox sessions: daemon, socket protocol, lifecycle |
+| [mcpserver](mcpserver.md) | The session surface over MCP (stdio) for any MCP client |
+
 `cmd/runanywhere` wires these together; it holds only CLI concerns
 (argument parsing, prompts, exit codes).
