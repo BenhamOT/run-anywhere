@@ -28,7 +28,9 @@ import (
 	"golang.org/x/term"
 )
 
-const version = "0.0.1-dev"
+// version is stamped by the release workflow via
+// -ldflags "-X main.version=…"; this default identifies local builds.
+var version = "0.0.1-dev"
 
 func init() {
 	sandbox.Register("darwin", vz.New)

@@ -1,0 +1,175 @@
+# Release: build, sign, and publish prebuilt binaries when a v* tag is pushed.
+#
+#   git tag v0.1.0 && git push origin v0.1.0
+#
+# Produces a GitHub release with:
+#   runanywhere_<tag>_darwin_arm64.tar.gz    (codesigned, vz entitlement)
+#   runanywhere_<tag>_darwin_amd64.tar.gz    (codesigned, vz entitlement)
+#   runanywhere_<tag>_linux_amd64.tar.gz     (static)
+#   runanywhere_<tag>_linux_arm64.tar.gz     (static)
+#   SHA256SUMS
+#
+# macOS signing has two modes:
+#   - Default (no secrets configured): ad-hoc signature with the
+#     virtualization entitlement. The vz backend works, but a binary
+#     downloaded via a browser is quarantined by Gatekeeper — users must
+#     install via curl/CLI or `xattr -d com.apple.quarantine` it.
+#   - Developer ID (recommended for public distribution): set the repo
+#     secrets MACOS_CERT_P12 (base64 of the .p12), MACOS_CERT_PASSWORD,
+#     MACOS_SIGN_IDENTITY ("Developer ID Application: Name (TEAMID)"),
+#     and for notarization APPLE_ID, APPLE_TEAM_ID, APPLE_APP_PASSWORD
+#     (an app-specific password). The workflow then signs with hardened
+#     runtime and notarizes, so browser downloads pass Gatekeeper.
+
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - run: go vet ./...
+      - run: go test ./...
+
+  darwin:
+    needs: test
+    runs-on: macos-14
+    strategy:
+      matrix:
+        arch: [arm64, amd64]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Build
+        env:
+          GOARCH: ${{ matrix.arch }}
+          CGO_ENABLED: "1" # Code-Hex/vz binds Virtualization.framework
+        run: |
+          go build -trimpath \
+            -ldflags "-X main.version=${GITHUB_REF_NAME#v}" \
+            -o runanywhere ./cmd/runanywhere
+
+      - name: Sign
+        env:
+          MACOS_CERT_P12: ${{ secrets.MACOS_CERT_P12 }}
+          MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+          MACOS_SIGN_IDENTITY: ${{ secrets.MACOS_SIGN_IDENTITY }}
+        run: |
+          if [ -n "$MACOS_CERT_P12" ]; then
+            security create-keychain -p ci build.keychain
+            security default-keychain -s build.keychain
+            security unlock-keychain -p ci build.keychain
+            printf '%s' "$MACOS_CERT_P12" | base64 -d > cert.p12
+            security import cert.p12 -k build.keychain \
+              -P "$MACOS_CERT_PASSWORD" -T /usr/bin/codesign
+            rm cert.p12
+            security set-key-partition-list -S apple-tool:,apple: \
+              -s -k ci build.keychain
+            codesign --force --options runtime --timestamp \
+              --entitlements build/vz.entitlements \
+              --sign "$MACOS_SIGN_IDENTITY" runanywhere
+          else
+            echo "::notice::MACOS_CERT_P12 not set — ad-hoc signing" \
+              "(browser downloads will hit Gatekeeper quarantine)"
+            codesign --force \
+              --entitlements build/vz.entitlements \
+              --sign - runanywhere
+          fi
+          codesign --verify --verbose runanywhere
+
+      - name: Notarize
+        env:
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+        run: |
+          if [ -n "$APPLE_ID" ]; then
+            ditto -c -k runanywhere notarize.zip
+            xcrun notarytool submit notarize.zip --wait \
+              --apple-id "$APPLE_ID" \
+              --team-id "$APPLE_TEAM_ID" \
+              --password "$APPLE_APP_PASSWORD"
+          else
+            echo "::notice::APPLE_ID not set — skipping notarization"
+          fi
+
+      - name: Smoke test
+        if: matrix.arch == 'arm64' # runner arch; amd64 runs under Rosetta anyway but keep it strict
+        run: |
+          ./runanywhere version
+          ./runanywhere version | grep -q "${GITHUB_REF_NAME#v}"
+
+      - name: Package
+        run: |
+          tar -czf "runanywhere_${GITHUB_REF_NAME}_darwin_${{ matrix.arch }}.tar.gz" runanywhere
+      - uses: actions/upload-artifact@v4
+        with:
+          name: darwin-${{ matrix.arch }}
+          path: "*.tar.gz"
+
+  linux:
+    needs: test
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        arch: [amd64, arm64]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Build
+        env:
+          GOARCH: ${{ matrix.arch }}
+          CGO_ENABLED: "0" # vz backend is darwin-only; linux binary is pure Go
+        run: |
+          go build -trimpath \
+            -ldflags "-X main.version=${GITHUB_REF_NAME#v}" \
+            -o runanywhere ./cmd/runanywhere
+
+      - name: Smoke test
+        if: matrix.arch == 'amd64'
+        run: |
+          ./runanywhere version
+          ./runanywhere version | grep -q "${GITHUB_REF_NAME#v}"
+
+      - name: Package
+        run: |
+          tar -czf "runanywhere_${GITHUB_REF_NAME}_linux_${{ matrix.arch }}.tar.gz" runanywhere
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-${{ matrix.arch }}
+          path: "*.tar.gz"
+
+  release:
+    needs: [darwin, linux]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          merge-multiple: true
+      - name: Checksums
+        run: sha256sum runanywhere_*.tar.gz > SHA256SUMS
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "runanywhere $GITHUB_REF_NAME" \
+            --generate-notes \
+            runanywhere_*.tar.gz SHA256SUMS
