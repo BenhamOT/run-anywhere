@@ -114,15 +114,43 @@ than promised. Per-package detail:
   flow, with the sandbox as the default rather than `pip install` on
   the host.
 - **CLI** (`cmd/runanywhere`) — `run`, `plan`, `sandbox`, `mcp`,
-  `validate`, `generate`, `version`.
+  `validate`, `generate`, `selftest`, `version`.
 
 Per-package documentation lives in [`docs/`](docs/README.md).
 
 Not built yet (in build order): install-phase registry restriction, the
-Linux rootless backend (and its secret store), the LLM fallback agent
-for build-failure recovery, Windows.
+Linux rootless backend (and its secret store), Windows.
 
-## Try it
+## Install
+
+Prebuilt binaries are on the [releases
+page](https://github.com/BenhamOT/run-anywhere/releases) for macOS
+(arm64/amd64) and Linux (amd64/arm64):
+
+```sh
+curl -fsSL -o runanywhere.tar.gz \
+  https://github.com/BenhamOT/run-anywhere/releases/latest/download/runanywhere_<tag>_darwin_arm64.tar.gz
+tar -xzf runanywhere.tar.gz && sudo mv runanywhere /usr/local/bin/
+```
+
+The macOS binaries are codesigned with the virtualization entitlement.
+Until releases carry a Developer ID signature, a binary downloaded via a
+**browser** is quarantined by Gatekeeper — install via `curl` as above
+(the CLI doesn't set the quarantine attribute), or clear it with
+`xattr -d com.apple.quarantine runanywhere`.
+
+To serve the sandbox tools to Claude Code as an MCP server:
+
+```sh
+claude mcp add runanywhere -- runanywhere mcp
+```
+
+Releases are cut by pushing a `v*` tag; see
+[`.github/workflows/release.yml`](.github/workflows/release.yml) for the
+build/sign/notarize pipeline and the repo secrets that enable Developer
+ID signing.
+
+## Try it (from source)
 
 ```sh
 ./scripts/build.sh   # go build + codesign with the virtualization entitlement

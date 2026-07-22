@@ -18,7 +18,7 @@ An open source tool that runs someone else's repo safely on your own machine. Po
 
 **What this means for design decisions:** the pre-flight approval screen and the deny-by-default egress policy are the product, not safety hygiene bolted onto a convenience tool. Convenience is the axis where a hosted link beats us; containment and legibility are the axis where nothing else competes. When a feature trades a legible security story for a smoother install, the security story wins.
 
-It also means the keyless `generate` design (below) is the shape of the product rather than a concession to not having an API budget: the agent is a primary user, so handing it the drafting work and validating what it writes through the same parser and planner as `run` is correct on the merits. The same seam is where build-failure recovery plugs in.
+It also means the keyless `generate` design (below) is the shape of the product rather than a concession to not having an API budget: the agent is a primary user, so handing it the drafting work and validating what it writes through the same parser and planner as `run` is correct on the merits. Build-failure recovery follows the same pattern and is descoped as an in-process feature: the assistant driving RunAnywhere debugs failed builds itself through persistent sandbox sessions (`runanywhere sandbox exec` retry loops) — there is no LLM recovery agent inside RunAnywhere.
 
 ## The v1 manifest (`runanywhere.md`)
 
@@ -65,7 +65,7 @@ This is the headline feature, not a footnote — see "Two users" above. A user
 who wanted convenience alone has cheaper options; the reason to reach for
 RunAnywhere is that it will run code you have not read.
 
-- Untrusted code + LLM-assembled build steps = treat every `runanywhere.md` as a potential prompt-injection vector against the fallback agent.
+- Untrusted code + LLM-assembled build steps = treat every `runanywhere.md`, and every repo doc that feeds a drafting prompt, as a potential prompt-injection vector against the external assistant driving RunAnywhere.
 - Strict, legible sandbox policy: no host filesystem access except the declared data folder; install-time network limited to package registries; runtime network deny-by-default except the manifest allowlist.
 - **Pre-flight approval screen** before anything runs — a human-readable summary ("This app wants: Python 3.12, your ANTHROPIC_API_KEY, network access to api.anthropic.com, a data folder") with a single approve step. This is the primary defense against malicious manifests and doubles as cost transparency (the user's own API key gets spent).
 - Secrets live in the OS keychain, injected as env vars at launch, scoped per-app.
@@ -74,15 +74,15 @@ RunAnywhere is that it will run code you have not read.
 
 - Platforms: macOS + Linux first; Windows after.
 - Web apps only — build, serve, open browser tab.
-- Deterministic manifest path; rely on the users LLM to generate the manifest file for manifest-less repos.
+- Deterministic manifest path; rely on the user's LLM to generate the manifest file for manifest-less repos.
 - Strict sandbox + pre-flight approval.
 - Usable end-to-end by an agent, not only a human at a TTY: every command has to be drivable non-interactively, fail with an error an agent can act on, and never require a decision the agent cannot make on the operator's behalf. Approval is the deliberate exception — it stays human.
 - Dependency/layer caching across runs; prebuilt guest base images for common stacks (Python/uv, Node, static). Honest progress UX ("Installing Python… step 2 of 5") — silent multi-minute builds feel broken.
 
-## Build order and current status (updated 2026-07-20)
+## Build order and current status (updated 2026-07-22)
 
-Steps 1–3 are **done**; the project is a working end-to-end tool on macOS for
-manifest-bearing repos. The README's Status section is the detailed,
+Steps 1–3 and 5 are **done**; the project is a working end-to-end tool on
+macOS for manifest-bearing repos. The README's Status section is the detailed,
 per-package source of truth — keep it current alongside this summary.
 
 1. ✅ Sandbox backend interface + macOS backend — `internal/sandbox` (backend
@@ -97,13 +97,21 @@ per-package source of truth — keep it current alongside this summary.
 3. ✅ Secrets (macOS keychain + injection), data-folder mapping, port
    forwarding, pre-flight approval screen (`internal/secrets`,
    `internal/preflight`), GitHub fetch without git (`internal/fetch`), and
-   the CLI (`run`, `validate`, `generate`, `selftest`, `version`).
+   the CLI (`run`, `plan`, `sandbox`, `mcp`, `validate`, `generate`,
+   `selftest`, `version`). Since extended with the agent surface
+   (2026-07-21): agent-first approval (`plan [--json]` emits the
+   pre-flight facts + a plan digest; `run --approved=<digest>` refuses on
+   drift), persistent sandbox sessions (`internal/session`, `runanywhere
+   sandbox preflight/start/exec/logs/list/stop`), the MCP server
+   (`internal/mcpserver`, `runanywhere mcp`), and the
+   `run-untrusted-repo` Claude Code skill
+   (`.claude/skills/run-untrusted-repo/SKILL.md`).
 4. ⬜ The Linux backend (fastest to iterate on; CI-friendly) — and its secret
    store (`internal/secrets` currently has a darwin keychain impl + stub).
    Worth more than its position suggests: the wedge user's agent is often
    running on Linux or in CI, so this is the platform that serves the
    primary user, not just the easy one.
-5. 🟡 Manifest generation from repo inspection is **done** and keyless
+5. ✅ Manifest generation from repo inspection is **done** and keyless
    (`internal/genmanifest` + the `generate` CLI command, 2026-07-20; the
    in-process Claude API path — `Completer`/`Generate`/`claude.go` and the
    `anthropic-sdk-go` dependency — was removed 2026-07-21, leaving the
@@ -118,8 +126,10 @@ per-package source of truth — keep it current alongside this summary.
    manifest-less repo auto-emits the same drafting prompt itself (so an
    assistant driving `run` can write the manifest inline and re-run),
    falling back to a plain error when the repo has no docs to infer from.
-   The LLM fallback *agent* (build-failure recovery during `run`) is
-   still ⬜.
+   Build-failure recovery is descoped as an in-process feature
+   (2026-07-22): the external assistant debugs failed builds itself via
+   sandbox sessions (`internal/session`), so no LLM recovery agent will
+   be built into RunAnywhere.
 6. ⬜ Windows backend; then v2 features (services, expensive-step
    annotations, Wasm tier exploration).
 
@@ -142,10 +152,12 @@ step completes.
 - **The long tail of builds is what kills tools in this genre.** Vagrant
   did exactly "clone a repo, run one command, get the app running," was
   everywhere for four years, and died to the maintenance cost of arbitrary
-  environments. The deterministic manifest plus an LLM recovery agent is
-  the right mitigation, but the recovery agent is the last unbuilt piece
-  and it decides whether this works on repo #500 or only on the reference
-  app.
+  environments. The deterministic manifest plus LLM-driven recovery is the
+  right mitigation. Recovery lives with the external assistant (debugging
+  failed builds through sandbox sessions), not an in-process agent — that
+  keeps RunAnywhere keyless, but it means the long-tail story is only as
+  good as the session tooling the assistant gets, and it still decides
+  whether this works on repo #500 or only on the reference app.
 - **The isolation primitive is commoditising underneath us.** Apple's
   `container` reached 1.0 in June 2026 doing VM-per-workload on
   Virtualization.framework, and microsandbox does local microVMs via
@@ -254,6 +266,14 @@ invariants change.
 - Debugging the VM: `RUNANYWHERE_DEBUG_KEEP=1` keeps instance state dirs;
   hidden `runanywhere debugvm <dir>` gives an interactive exec loop
   (details in the README's Development section).
+- Releases: pushing a `v*` tag runs `.github/workflows/release.yml` —
+  vet/test, then prebuilt binaries for darwin arm64/amd64 (cgo, codesigned
+  with the vz entitlement on a macOS runner) and static linux amd64/arm64,
+  tarballs + SHA256SUMS published as a GitHub release. `main.version` is a
+  `var` stamped via `-ldflags`. macOS signing is ad-hoc until the Developer
+  ID / notarization repo secrets documented in the workflow header are set;
+  until then browser-downloaded binaries hit Gatekeeper quarantine (curl
+  installs are unaffected — the README Install section covers this).
 
 ## Working conventions
 
