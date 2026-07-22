@@ -1,8 +1,18 @@
 # Internal package docs
 
 One file per package under `internal/`, describing what the package does,
-its public surface, and the invariants it upholds. The flow of a
-`runanywhere run` invocation touches them in this order:
+its public surface, and the invariants it upholds.
+
+RunAnywhere's primary purpose is giving AI agents a safe local sandbox to
+execute code in. Two packages serve that agent surface directly:
+
+| Package | Role |
+| --- | --- |
+| [session](session.md) | Persistent sandbox sessions: daemon, socket protocol, file transfer, lifecycle |
+| [mcpserver](mcpserver.md) | The session surface over MCP (stdio) for any MCP client, plus `execute_code` |
+
+The `runanywhere run` flow — fetch a repo, approve it, build and serve it
+— touches the rest in this order:
 
 | Package | Role |
 | --- | --- |
@@ -17,14 +27,6 @@ its public surface, and the invariants it upholds. The flow of a
 | [sandbox/vz](sandbox-vz.md) | The macOS backend: a Linux VM on Virtualization.framework |
 | [sandbox/sandboxtest](sandbox-sandboxtest.md) | In-memory fake backend for tests |
 | [orchestrator](orchestrator.md) | Executes a `Plan` against any backend |
-
-Two packages serve the agent surface (sessions and MCP; see the README's
-Status section) rather than the `run` flow:
-
-| Package | Role |
-| --- | --- |
-| [session](session.md) | Persistent sandbox sessions: daemon, socket protocol, lifecycle |
-| [mcpserver](mcpserver.md) | The session surface over MCP (stdio) for any MCP client |
 
 `cmd/runanywhere` wires these together; it holds only CLI concerns
 (argument parsing, prompts, exit codes).

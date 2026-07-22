@@ -2,9 +2,9 @@
 
 ## What this project is
 
-An open source tool that runs someone else's repo safely on your own machine. Point it at a GitHub URL or a local dir; it builds the app in an ephemeral VM sandbox with deny-by-default network egress and no host filesystem access beyond a declared data folder, then runs it — no toolchain knowledge required.
+An open source tool that empowers AI agents to run code locally on the user's machine, safely. An agent (Claude Code, Codex, any MCP client) gets an ephemeral VM sandbox with deny-by-default network egress and no host filesystem access beyond what a human approved: `execute_code` for zero-grant snippets, persistent sessions for build/test/debug loops, and the full `run` flow — point it at a GitHub URL or a local dir and it builds and serves the app, no toolchain knowledge required. The same binary works for a human at a terminal.
 
-**One-line pitch:** "the sandbox you run untrusted repos in — a GitHub URL in, a running app out, nothing else on your machine touched."
+**One-line pitch:** "the sandbox your agent runs code in — locally, on your machine, with nothing else on it touched."
 
 **Motivation:** AI assistants made it trivial to produce code and no easier to trust it. There is now far more code worth running than there is code worth trusting, and no local tool closes that gap without asking the user to install a container stack first.
 
@@ -12,13 +12,13 @@ An open source tool that runs someone else's repo safely on your own machine. Po
 
 ### Two users, in priority order
 
-1. **The wedge — someone with a coding agent that was told "clone this repo and run it."** Today that happens unsandboxed, on a laptop, with real credentials in the environment. There is no good local answer: the funded competition (E2B, Daytona, Modal, Cloudflare Dynamic Workers) is cloud-first and billed per second. Local-first + zero-install + declarative egress + keychain-scoped secrets is unoccupied ground. This user also solves our distribution problem — their agent installs RunAnywhere because its operator said so, instead of a stranger being asked to trust an unfamiliar binary.
+1. **The primary user — an AI coding agent executing code on its operator's machine.** "Clone this repo and run it", "write a script and run it", "does this project's test suite pass" — today all of that happens unsandboxed, on a laptop, with real credentials in the environment. There is no good local answer: the funded competition (E2B, Daytona, Modal, Cloudflare Dynamic Workers) is cloud-first and billed per second. Local-first + zero-install + declarative egress + keychain-scoped secrets is unoccupied ground. This is who the agent-execution surface (zero-grant `execute_code`, persistent sessions, the MCP server, digest-checked approval) exists for, and this user also solves our distribution problem — their agent installs RunAnywhere because its operator said so, instead of a stranger being asked to trust an unfamiliar binary.
 
-2. **The demo — a non-technical person handed a GitHub URL by a friend who vibe-coded something.** Real, and still the v1 acceptance test (see the reference app below), but not the wedge. For a plain web app, "deploy it and send a link" makes the recipient install *nothing at all*, and one-command deploys to Cloudflare/Vercel keep getting cheaper. We only clearly win where hosting is wrong: the user spends their own API key, the data is private and local, the app touches local files or hardware, it must work offline, or the author refuses an ongoing hosting bill and the liability attached to it.
+2. **The demo — a non-technical person handed a GitHub URL by a friend who vibe-coded something.** Real, and still the v1 acceptance test (see the reference app below), but secondary. For a plain web app, "deploy it and send a link" makes the recipient install *nothing at all*, and one-command deploys to Cloudflare/Vercel keep getting cheaper. We only clearly win where hosting is wrong: the user spends their own API key, the data is private and local, the app touches local files or hardware, it must work offline, or the author refuses an ongoing hosting bill and the liability attached to it.
 
 **What this means for design decisions:** the pre-flight approval screen and the deny-by-default egress policy are the product, not safety hygiene bolted onto a convenience tool. Convenience is the axis where a hosted link beats us; containment and legibility are the axis where nothing else competes. When a feature trades a legible security story for a smoother install, the security story wins.
 
-It also means the keyless `generate` design (below) is the shape of the product rather than a concession to not having an API budget: the agent is a primary user, so handing it the drafting work and validating what it writes through the same parser and planner as `run` is correct on the merits. Build-failure recovery follows the same pattern and is descoped as an in-process feature: the assistant driving RunAnywhere debugs failed builds itself through persistent sandbox sessions (`runanywhere sandbox exec` retry loops) — there is no LLM recovery agent inside RunAnywhere.
+It also means the keyless `generate` design (below) is the shape of the product rather than a concession to not having an API budget: the agent is the primary user, so handing it the drafting work and validating what it writes through the same parser and planner as `run` is correct on the merits. Build-failure recovery follows the same pattern and is descoped as an in-process feature: the assistant driving RunAnywhere debugs failed builds itself through persistent sandbox sessions (`runanywhere sandbox exec` retry loops) — there is no LLM recovery agent inside RunAnywhere.
 
 ## The v1 manifest (`runanywhere.md`)
 
@@ -82,8 +82,9 @@ RunAnywhere is that it will run code you have not read.
 ## Build order and current status (updated 2026-07-22)
 
 Steps 1–3 and 5 are **done**; the project is a working end-to-end tool on
-macOS for manifest-bearing repos. The README's Status section is the detailed,
-per-package source of truth — keep it current alongside this summary.
+macOS for manifest-bearing repos. The per-package docs in `docs/` are the
+detailed source of truth — keep them current alongside this summary (the
+README deliberately carries no status section).
 
 1. ✅ Sandbox backend interface + macOS backend — `internal/sandbox` (backend
    seam + in-memory fake) and `internal/sandbox/vz`: a real Linux VM on Apple
@@ -301,4 +302,4 @@ invariants change.
 - Prefer boring, auditable dependencies; this tool asks users to trust it with code execution.
 - Judge every feature against both users: an agent driving the CLI on an operator's behalf, and someone who cannot set up a dev environment. A feature that serves neither is out of scope; when they conflict, the agent path wins on ergonomics and the human path wins on anything involving approval.
 - Build with `scripts/build.sh`, not bare `go build` — the binary must be codesigned with the virtualization entitlement (`build/vz.entitlements`) or the vz backend won't start.
-- A Stop hook (`.claude/hooks/remind-claude-md.sh`) blocks the end of a Claude session once when source files are newer than CLAUDE.md. Update the stale sections (this status list, the README Status section); if nothing is stale, `command touch CLAUDE.md` to clear the check (always use the `command` prefix: this machine's zsh profile defines a `touch` function that SSHes to a remote host).
+- A Stop hook (`.claude/hooks/remind-claude-md.sh`) blocks the end of a Claude session once when source files are newer than CLAUDE.md. Update the stale sections (this status list, the `docs/` package docs); if nothing is stale, `command touch CLAUDE.md` to clear the check (always use the `command` prefix: this machine's zsh profile defines a `touch` function that SSHes to a remote host).
