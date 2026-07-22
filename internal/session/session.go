@@ -27,6 +27,7 @@ import (
 
 	"runanywhere/internal/orchestrator"
 	"runanywhere/internal/sandbox"
+	"runanywhere/internal/toolchain"
 )
 
 // DefaultIdle is how long a session survives without any client activity
@@ -39,8 +40,18 @@ type Spec struct {
 	// Name identifies the session in every CLI command and names its
 	// state dir.
 	Name string `json:"name"`
-	// RepoDir is the host directory mounted read-write at /app.
-	RepoDir string `json:"repo_dir"`
+	// RepoDir is the host directory mounted read-write at /app. Empty
+	// means no host directory is shared: the daemon creates a private
+	// scratch workspace under the session dir and mounts that at /app
+	// instead. The workspace lives and dies with the session.
+	RepoDir string `json:"repo_dir,omitempty"`
+	// Runtime names the toolchain provisioned in the guest before any
+	// command runs ("python3", "node", "python+uv"; empty = none — see
+	// internal/toolchain). Picking a runtime grants no capability: its
+	// setup commands are RunAnywhere-authored constants run once with
+	// install-phase egress before the first user command, so Runtime is
+	// excluded from the approval digest, like the name and timeouts.
+	Runtime string `json:"runtime,omitempty"`
 	// AllowHosts is the egress allowlist every exec runs under.
 	AllowHosts []string `json:"allow_hosts,omitempty"`
 	// AllowRegistries permits package-registry egress for every exec in
@@ -62,6 +73,10 @@ type Spec struct {
 	// IdleSeconds is the idle shutdown timeout; 0 means DefaultIdle,
 	// negative disables the timeout.
 	IdleSeconds int `json:"idle_seconds,omitempty"`
+	// MaxAgeSeconds caps the session's total lifetime regardless of
+	// activity — the ceiling on "agents can spin up VMs freely". 0 or
+	// negative means no cap (the idle timeout still applies).
+	MaxAgeSeconds int `json:"max_age_seconds,omitempty"`
 }
 
 var validName = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,40}$`)
@@ -72,8 +87,8 @@ func (s *Spec) Validate() error {
 	if !validName.MatchString(s.Name) {
 		return fmt.Errorf("session name %q must be lowercase letters, digits, and hyphens (max 41 chars)", s.Name)
 	}
-	if s.RepoDir == "" {
-		return fmt.Errorf("session %s has no repo dir", s.Name)
+	if _, err := toolchain.Lookup(s.Runtime); err != nil {
+		return err
 	}
 	for _, p := range s.ForwardPorts {
 		if p < 1 || p > 65535 {
@@ -93,6 +108,40 @@ func (s *Spec) Idle() time.Duration {
 	default:
 		return time.Duration(s.IdleSeconds) * time.Second
 	}
+}
+
+// MaxAge returns the effective lifetime cap (0 = none).
+func (s *Spec) MaxAge() time.Duration {
+	if s.MaxAgeSeconds <= 0 {
+		return 0
+	}
+	return time.Duration(s.MaxAgeSeconds) * time.Second
+}
+
+// ZeroGrant reports whether this spec asks for nothing a human could
+// meaningfully approve: no egress, no registry access, no secrets, no
+// host directory, and no forwarded ports — only a scratch workspace
+// RunAnywhere creates and removes itself. Zero-grant sessions may start
+// without the digest ceremony; anything above zero-grant keeps it in
+// full. (Forwarded ports count as a grant: they let sandboxed code
+// serve on the user's localhost.)
+func (s *Spec) ZeroGrant() bool {
+	return s.RepoDir == "" &&
+		len(s.AllowHosts) == 0 &&
+		!s.AllowRegistries &&
+		len(s.SecretNames) == 0 &&
+		len(s.ForwardPorts) == 0
+}
+
+// AppID is the keychain scope for the session's secrets: the same ID
+// `runanywhere run` uses when the session sits on a repo checkout, so a
+// secret typed once for an app is available to sessions on the same
+// checkout; repo-less sessions get their own per-name scope.
+func (s *Spec) AppID() string {
+	if s.RepoDir != "" {
+		return LocalAppID(s.RepoDir)
+	}
+	return "session-" + s.Name
 }
 
 // Digest fingerprints the approval-relevant parts of a spec, mirroring
@@ -126,7 +175,15 @@ func (s *Spec) Render() string {
 
 	w("Sandbox session %q wants:", s.Name)
 	w("")
-	w("  Repo      %s — mounted read-write at /app in the VM", s.RepoDir)
+	if s.RepoDir != "" {
+		w("  Repo      %s — mounted read-write at /app in the VM", s.RepoDir)
+	} else {
+		w("  Workspace a scratch folder RunAnywhere creates for this session —")
+		w("            no host directory is shared; it is removed with the session")
+	}
+	if rt, err := toolchain.Lookup(s.Runtime); err == nil && rt.Name != "none" {
+		w("  Runtime   %s — provisioned by RunAnywhere before any command runs", rt.Name)
+	}
 
 	switch {
 	case s.AllowRegistries && len(s.AllowHosts) > 0:
@@ -170,6 +227,9 @@ func (s *Spec) Render() string {
 	} else {
 		w("  Idle      no timeout — runs until `sandbox stop %s`", s.Name)
 	}
+	if maxAge := s.MaxAge(); maxAge > 0 {
+		w("  Lifetime  hard stop after %s, active or not", maxAge)
+	}
 
 	w("")
 	w("Every command later run in this session is confined to this policy;")
@@ -178,13 +238,28 @@ func (s *Spec) Render() string {
 }
 
 // sandboxSpec maps the session policy onto the backend seam. secretValues
-// are the resolved values for SecretNames — in memory only.
-func (s *Spec) sandboxSpec(secretValues map[string]string) sandbox.Spec {
+// are the resolved values for SecretNames — in memory only. appDir is the
+// host directory to mount at /app: the repo dir, or the session's scratch
+// workspace when the spec has none. The runtime's env rides ExpandEnv
+// alongside SetEnv (SetEnv wins on a key collision, so a session can
+// still override e.g. a venv location).
+func (s *Spec) sandboxSpec(secretValues map[string]string, appDir string) sandbox.Spec {
+	var expand map[string]string
+	rt, _ := toolchain.Lookup(s.Runtime) // validated at start
+	if len(rt.Env) > 0 || len(s.SetEnv) > 0 {
+		expand = make(map[string]string, len(rt.Env)+len(s.SetEnv))
+		for k, v := range rt.Env {
+			expand[k] = v
+		}
+		for k, v := range s.SetEnv {
+			expand[k] = v
+		}
+	}
 	return sandbox.Spec{
 		AppName:   "session-" + s.Name,
-		RepoDir:   s.RepoDir,
+		RepoDir:   appDir,
 		Env:       secretValues,
-		ExpandEnv: s.SetEnv,
+		ExpandEnv: expand,
 		Network:   sandbox.NetworkPolicy{AllowHosts: s.AllowHosts},
 	}
 }

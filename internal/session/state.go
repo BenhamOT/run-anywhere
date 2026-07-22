@@ -29,6 +29,9 @@ type State struct {
 	// Forwards maps guest port ("8000") to the host address serving it.
 	Forwards map[string]string `json:"forwards,omitempty"`
 	Backend  string            `json:"backend,omitempty"`
+	// Workspace is the host path of the scratch dir mounted at /app when
+	// the spec has no repo dir. Removed with the session.
+	Workspace string `json:"workspace,omitempty"`
 }
 
 // DefaultRoot is where session state dirs live: alongside the rest of
@@ -52,6 +55,10 @@ func Dir(root, name string) string        { return filepath.Join(root, name) }
 func SocketPath(root, name string) string { return filepath.Join(Dir(root, name), "daemon.sock") }
 func LogPath(root, name string) string    { return filepath.Join(Dir(root, name), "session.log") }
 func statePath(root, name string) string  { return filepath.Join(Dir(root, name), "state.json") }
+
+// WorkspaceDir is the scratch dir a repo-less session mounts at /app; it
+// lives inside the session dir so a clean stop removes it with the rest.
+func WorkspaceDir(root, name string) string { return filepath.Join(Dir(root, name), "workspace") }
 
 // LoadState reads a session's state file. os.IsNotExist errors mean no
 // such session.

@@ -3,15 +3,19 @@ package mcpserver
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"runanywhere/internal/secrets"
 	"runanywhere/internal/session"
+	"runanywhere/internal/toolchain"
 )
 
 // specArgs is the session policy as MCP tool input; it deliberately
@@ -19,34 +23,41 @@ import (
 type specArgs struct {
 	Name            string            `json:"name"`
 	RepoDir         string            `json:"repo_dir"`
+	Runtime         string            `json:"runtime"`
 	AllowHosts      []string          `json:"allow_hosts"`
 	AllowRegistries bool              `json:"allow_registries"`
 	ForwardPorts    []int             `json:"forward_ports"`
 	Secrets         []string          `json:"secrets"`
 	SetEnv          map[string]string `json:"set_env"`
 	IdleSeconds     int               `json:"idle_seconds"`
+	MaxAgeSeconds   int               `json:"max_age_seconds"`
 }
 
 func (a *specArgs) spec() (session.Spec, error) {
 	if a.Name == "" {
 		a.Name = "work"
 	}
-	abs, err := filepath.Abs(a.RepoDir)
-	if err != nil {
-		return session.Spec{}, err
-	}
-	if fi, err := os.Stat(abs); err != nil || !fi.IsDir() {
-		return session.Spec{}, fmt.Errorf("repo_dir %q is not a local directory — sessions run on a local checkout", a.RepoDir)
+	abs := ""
+	if a.RepoDir != "" {
+		var err error
+		if abs, err = filepath.Abs(a.RepoDir); err != nil {
+			return session.Spec{}, err
+		}
+		if fi, err := os.Stat(abs); err != nil || !fi.IsDir() {
+			return session.Spec{}, fmt.Errorf("repo_dir %q is not a local directory — sessions run on a local checkout (omit repo_dir for a scratch workspace)", a.RepoDir)
+		}
 	}
 	spec := session.Spec{
 		Name:            a.Name,
 		RepoDir:         abs,
+		Runtime:         a.Runtime,
 		AllowHosts:      a.AllowHosts,
 		AllowRegistries: a.AllowRegistries,
 		ForwardPorts:    a.ForwardPorts,
 		SecretNames:     a.Secrets,
 		SetEnv:          a.SetEnv,
 		IdleSeconds:     a.IdleSeconds,
+		MaxAgeSeconds:   a.MaxAgeSeconds,
 	}
 	return spec, spec.Validate()
 }
@@ -58,7 +69,11 @@ var specProperties = map[string]any{
 	},
 	"repo_dir": map[string]any{
 		"type":        "string",
-		"description": "Absolute path of the local checkout to mount read-write at /app.",
+		"description": "Absolute path of a local checkout to mount read-write at /app. Omit for a private scratch workspace that lives and dies with the session.",
+	},
+	"runtime": map[string]any{
+		"type":        "string",
+		"description": "Toolchain provisioned in the guest before any command runs: python3, node, or python+uv. Grants no capability; omit for none.",
 	},
 	"allow_hosts": map[string]any{
 		"type":        "array",
@@ -87,9 +102,19 @@ var specProperties = map[string]any{
 		"type":        "integer",
 		"description": "Idle shutdown timeout in seconds. 0 = default (30 min), negative = never.",
 	},
+	"max_age_seconds": map[string]any{
+		"type":        "integer",
+		"description": "Hard lifetime cap in seconds, reached active or not. 0 = no cap.",
+	},
 }
 
 func schema(required []string, props map[string]any) map[string]any {
+	if required == nil {
+		// Always an array on the wire: a JSON null here fails schema
+		// validation in some MCP clients (Claude Code rejects the whole
+		// tools/list on it).
+		required = []string{}
+	}
 	return map[string]any{
 		"type":       "object",
 		"properties": props,
@@ -113,8 +138,9 @@ func sessionTools() []tool {
 			description: "Compute the isolation policy for a new sandbox session WITHOUT starting anything. " +
 				"Returns a human-readable summary and an approval digest. You MUST show the summary to the human verbatim " +
 				"and get their explicit approval before calling sandbox_start with the digest. Never invent or reuse a digest " +
-				"the human has not seen the summary for.",
-			schema: schema([]string{"repo_dir"}, specProperties),
+				"the human has not seen the summary for. Exception: a zero-grant policy (no repo_dir, no network, no " +
+				"registries, no secrets, no forwarded ports) needs no approval — the result says so.",
+			schema: schema(nil, specProperties),
 			call: func(ctx context.Context, args json.RawMessage) (string, error) {
 				var a specArgs
 				if err := json.Unmarshal(args, &a); err != nil {
@@ -124,17 +150,22 @@ func sessionTools() []tool {
 				if err != nil {
 					return "", err
 				}
+				if spec.ZeroGrant() {
+					return fmt.Sprintf("%s\nThis policy is zero-grant — no network, no secrets, no host access — so there is nothing to approve. Call sandbox_start with the same arguments; no digest needed.",
+						spec.Render()), nil
+				}
 				return fmt.Sprintf("%s\nApproval digest: %s\n\nShow the summary above to the human unedited. Once they explicitly approve, call sandbox_start with the same arguments plus approved=%q.",
 					spec.Render(), spec.Digest(), spec.Digest()), nil
 			},
 		},
 		{
 			name: "sandbox_start",
-			description: "Boot an approved sandbox session (a local VM with the declared policy). Requires the digest from " +
-				"preflight after the human approved the summary; refuses to start if the policy changed. Booting takes ~1–2 " +
-				"minutes (longer on first use while the guest image downloads).",
-			schema: schema([]string{"repo_dir", "approved"}, merge(specProperties, map[string]any{
-				"approved": map[string]any{"type": "string", "description": "Digest from preflight that the human approved."},
+			description: "Boot a sandbox session (a local VM with the declared policy). Any policy that grants something — " +
+				"a repo dir, network, registries, secrets, forwarded ports — requires the digest from preflight after the " +
+				"human approved the summary, and refuses to start if the policy changed. A zero-grant policy starts without " +
+				"a digest. Booting takes ~1–2 minutes (longer on first use while the guest image downloads).",
+			schema: schema(nil, merge(specProperties, map[string]any{
+				"approved": map[string]any{"type": "string", "description": "Digest from preflight that the human approved. Required unless the policy is zero-grant."},
 			})),
 			call: func(ctx context.Context, args json.RawMessage) (string, error) {
 				var a struct {
@@ -148,10 +179,15 @@ func sessionTools() []tool {
 				if err != nil {
 					return "", err
 				}
-				if a.Approved != spec.Digest() {
-					return "", fmt.Errorf("approved digest does not match this policy (got %s, policy is %s) — run preflight again and have the human approve the current summary", a.Approved, spec.Digest())
+				switch {
+				case a.Approved != "":
+					if a.Approved != spec.Digest() {
+						return "", fmt.Errorf("approved digest does not match this policy (got %s, policy is %s) — run preflight again and have the human approve the current summary", a.Approved, spec.Digest())
+					}
+				case !spec.ZeroGrant():
+					return "", fmt.Errorf("this policy grants capabilities, so it needs human approval: call preflight, show the summary to the human, and pass the digest as approved")
 				}
-				secretValues, err := session.ResolveSecrets(secrets.NewStore(), session.LocalAppID(spec.RepoDir), spec.SecretNames)
+				secretValues, err := session.ResolveSecrets(secrets.NewStore(), spec.AppID(), spec.SecretNames)
 				if err != nil {
 					return "", err
 				}
@@ -277,7 +313,199 @@ func sessionTools() []tool {
 				return fmt.Sprintf("Session %q stopped.", a.Name), nil
 			},
 		},
+		{
+			name: "sandbox_write_file",
+			description: "Write a file into a running session's workspace (the directory mounted at /app in the VM). " +
+				"Path is workspace-relative; parent directories are created. Content is UTF-8 text, or base64 with " +
+				"encoding=\"base64\". Max 8 MB per transfer.",
+			schema: schema([]string{"name", "path", "content"}, merge(nameProp(), map[string]any{
+				"path":     map[string]any{"type": "string", "description": "Workspace-relative destination path."},
+				"content":  map[string]any{"type": "string", "description": "File content."},
+				"encoding": map[string]any{"type": "string", "enum": []string{"utf8", "base64"}, "description": "How content is encoded. Default utf8."},
+			})),
+			call: func(ctx context.Context, args json.RawMessage) (string, error) {
+				var a struct {
+					Name     string `json:"name"`
+					Path     string `json:"path"`
+					Content  string `json:"content"`
+					Encoding string `json:"encoding"`
+				}
+				if err := json.Unmarshal(args, &a); err != nil {
+					return "", err
+				}
+				data := []byte(a.Content)
+				if a.Encoding == "base64" {
+					var err error
+					if data, err = base64.StdEncoding.DecodeString(a.Content); err != nil {
+						return "", fmt.Errorf("content is not valid base64: %w", err)
+					}
+				}
+				r, err := root()
+				if err != nil {
+					return "", err
+				}
+				if err := session.WriteFile(r, a.Name, a.Path, data); err != nil {
+					return "", err
+				}
+				return fmt.Sprintf("Wrote %d bytes to %s (guest: %s).", len(data), a.Path, path.Join(session.GuestAppDir, a.Path)), nil
+			},
+		},
+		{
+			name: "sandbox_read_file",
+			description: "Read a file from a running session's workspace (the directory mounted at /app in the VM). " +
+				"Text comes back verbatim; binary content comes back base64-encoded and marked as such. Max 8 MB.",
+			schema: schema([]string{"name", "path"}, merge(nameProp(), map[string]any{
+				"path": map[string]any{"type": "string", "description": "Workspace-relative path to read."},
+			})),
+			call: func(ctx context.Context, args json.RawMessage) (string, error) {
+				var a struct {
+					Name string `json:"name"`
+					Path string `json:"path"`
+				}
+				if err := json.Unmarshal(args, &a); err != nil {
+					return "", err
+				}
+				r, err := root()
+				if err != nil {
+					return "", err
+				}
+				b, err := session.ReadFile(r, a.Name, a.Path)
+				if err != nil {
+					return "", err
+				}
+				if !utf8.Valid(b) {
+					return "[binary content, base64-encoded]\n" + base64.StdEncoding.EncodeToString(b), nil
+				}
+				return string(b), nil
+			},
+		},
+		{
+			name: "sandbox_list_files",
+			description: "List one directory of a running session's workspace (default: the workspace root, mounted at /app). " +
+				"Non-recursive; call again on subdirectories to walk.",
+			schema: schema([]string{"name"}, merge(nameProp(), map[string]any{
+				"path": map[string]any{"type": "string", "description": "Workspace-relative directory. Omit for the root."},
+			})),
+			call: func(ctx context.Context, args json.RawMessage) (string, error) {
+				var a struct {
+					Name string `json:"name"`
+					Path string `json:"path"`
+				}
+				if err := json.Unmarshal(args, &a); err != nil {
+					return "", err
+				}
+				r, err := root()
+				if err != nil {
+					return "", err
+				}
+				files, err := session.ListFiles(r, a.Name, a.Path)
+				if err != nil {
+					return "", err
+				}
+				if len(files) == 0 {
+					return "(empty directory)", nil
+				}
+				out, err := json.MarshalIndent(files, "", "  ")
+				return string(out), err
+			},
+		},
+		{
+			name: "execute_code",
+			description: "Run a code snippet in an isolated local VM: no network, no secrets, no host filesystem access — " +
+				"a zero-grant sandbox session, so no human approval is needed. The first call boots the session " +
+				"(up to ~2 minutes; longer if the guest image must download); later calls reuse it until it idles out. " +
+				"Output is the last 64 KB; have the code write bigger results to files and fetch them with " +
+				"sandbox_read_file (the session is named exec-<runtime>). For repo work or anything needing network, " +
+				"use preflight/sandbox_start instead.",
+			schema: schema([]string{"code"}, map[string]any{
+				"code":    map[string]any{"type": "string", "description": "The code to run."},
+				"runtime": map[string]any{"type": "string", "description": "python3 (default), node, or python+uv."},
+				"timeout_seconds": map[string]any{
+					"type":        "integer",
+					"description": "Kill the snippet after this long. Default 300.",
+				},
+			}),
+			call: func(ctx context.Context, args json.RawMessage) (string, error) {
+				var a struct {
+					Code           string `json:"code"`
+					Runtime        string `json:"runtime"`
+					TimeoutSeconds int    `json:"timeout_seconds"`
+				}
+				if err := json.Unmarshal(args, &a); err != nil {
+					return "", err
+				}
+				if a.Runtime == "" {
+					a.Runtime = "python3"
+				}
+				if a.TimeoutSeconds <= 0 {
+					a.TimeoutSeconds = 300
+				}
+				r, err := root()
+				if err != nil {
+					return "", err
+				}
+				return executeCode(ctx, r, a.Runtime, a.Code, time.Duration(a.TimeoutSeconds)*time.Second)
+			},
+		},
 	}
+}
+
+// executeCode is the composed interpreter shape: reuse (or boot) the
+// zero-grant session for the runtime, write the snippet into its
+// workspace, exec it, and return the output. Zero-grant is what makes
+// the auto-start legitimate — the session can reach no network, no
+// secrets, and no host state beyond a folder RunAnywhere created.
+func executeCode(ctx context.Context, root, runtimeName, code string, timeout time.Duration) (string, error) {
+	rt, err := toolchain.Lookup(runtimeName)
+	if err != nil {
+		return "", err
+	}
+	if rt.RunFile("x") == "" {
+		return "", fmt.Errorf("runtime %q cannot run one-shot snippets", rt.Name)
+	}
+	name := "exec-" + sanitizeName(rt.Name)
+
+	if _, err := session.Ping(root, name); err != nil {
+		spec := session.Spec{Name: name, Runtime: rt.Name}
+		if !spec.ZeroGrant() {
+			// Defensive: executeCode must never boot anything a human
+			// would have needed to approve.
+			return "", fmt.Errorf("internal error: execute_code produced a non-zero-grant spec")
+		}
+		var progress bytes.Buffer
+		if _, err := session.Start(ctx, session.StartOptions{Root: root, Spec: spec, Progress: &progress}); err != nil {
+			return "", fmt.Errorf("starting the %s session: %w", name, err)
+		}
+	}
+
+	file := fmt.Sprintf("snippet-%d%s", time.Now().UnixNano(), rt.FileExt)
+	if err := session.WriteFile(root, name, file, []byte(code)); err != nil {
+		return "", err
+	}
+	execCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	var out tailBuffer
+	exit, err := session.Exec(execCtx, root, name, rt.RunFile(path.Join(session.GuestAppDir, file)), &out, &out)
+	if execCtx.Err() == context.DeadlineExceeded {
+		return "", fmt.Errorf("snippet timed out after %s and was killed; partial output:\n%s", timeout, out.String())
+	}
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("%s\n(exit code %d)", out.String(), exit), nil
+}
+
+// sanitizeName maps a runtime name onto the session-name alphabet
+// (lowercase letters, digits, hyphens): "python+uv" → "python-uv".
+func sanitizeName(s string) string {
+	return strings.Map(func(r rune) rune {
+		switch {
+		case r >= 'a' && r <= 'z', r >= '0' && r <= '9':
+			return r
+		default:
+			return '-'
+		}
+	}, strings.ToLower(s))
 }
 
 func merge(base, extra map[string]any) map[string]any {

@@ -92,6 +92,57 @@ func Exec(ctx context.Context, root, name, shell string, stdout, stderr io.Write
 	}
 }
 
+// fileOp does a one-frame request/response round-trip for the file ops.
+func fileOp(root, name string, req request) (*frame, error) {
+	conn, err := dial(root, name)
+	if err != nil {
+		return nil, err
+	}
+	defer conn.Close()
+	conn.SetDeadline(time.Now().Add(30 * time.Second))
+	if err := json.NewEncoder(conn).Encode(req); err != nil {
+		return nil, err
+	}
+	var f frame
+	if err := json.NewDecoder(conn).Decode(&f); err != nil {
+		return nil, err
+	}
+	if f.Error != "" {
+		return nil, fmt.Errorf("session %s: %s", name, f.Error)
+	}
+	if !f.OK {
+		return nil, fmt.Errorf("session %s: bad %s reply", name, req.Op)
+	}
+	return &f, nil
+}
+
+// WriteFile writes data to a workspace-relative path inside the
+// session's /app mount, creating parent directories. Paths outside the
+// workspace are refused by the daemon.
+func WriteFile(root, name, path string, data []byte) error {
+	_, err := fileOp(root, name, request{Op: "write_file", Path: path, Data: data})
+	return err
+}
+
+// ReadFile reads a workspace-relative file from the session's /app mount.
+func ReadFile(root, name, path string) ([]byte, error) {
+	f, err := fileOp(root, name, request{Op: "read_file", Path: path})
+	if err != nil {
+		return nil, err
+	}
+	return f.Data, nil
+}
+
+// ListFiles lists one directory of the session's /app mount (path "" or
+// "." is the workspace root). Non-recursive; agents walk as needed.
+func ListFiles(root, name, path string) ([]FileEntry, error) {
+	f, err := fileOp(root, name, request{Op: "list_files", Path: path})
+	if err != nil {
+		return nil, err
+	}
+	return f.Files, nil
+}
+
 // Stop asks a running daemon to shut down and waits for it to finish
 // tearing the VM down (its state dir disappears). Stale sessions — dead
 // daemon, leftover dir — are cleaned up directly.

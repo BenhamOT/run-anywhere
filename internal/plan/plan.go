@@ -11,6 +11,7 @@ import (
 
 	"runanywhere/internal/manifest"
 	"runanywhere/internal/sandbox"
+	"runanywhere/internal/toolchain"
 )
 
 // Plan is everything the orchestrator needs to build, run, and expose an app.
@@ -52,11 +53,15 @@ func Build(m *manifest.Manifest) (*Plan, error) {
 	if err != nil {
 		return nil, err
 	}
+	rt, err := runtimeFor(m.Runtime)
+	if err != nil {
+		return nil, err
+	}
 	return &Plan{
 		AppName:        m.Name,
 		Runtime:        m.Runtime,
-		ToolchainSteps: toolchainSteps(m.Runtime),
-		ToolchainEnv:   toolchainEnv(m.Runtime),
+		ToolchainSteps: rt.Setup,
+		ToolchainEnv:   rt.Env,
 		InstallSteps:   m.Install,
 		RunCommands:    m.Run,
 		Secrets:        m.Secrets,
@@ -70,29 +75,19 @@ func Build(m *manifest.Manifest) (*Plan, error) {
 	}, nil
 }
 
-// toolchainSteps maps a manifest runtime to the commands that make its
-// package manager available in a bare guest. Idempotent (no-ops when the
-// tool exists) so prebuilt base images can skip the work later. uv also
-// provisions the Python version itself, so it covers python+uv fully.
-func toolchainSteps(rt manifest.Runtime) []string {
+// runtimeFor maps a manifest runtime entry onto the shared toolchain
+// request the session layer also consumes (see internal/toolchain), so
+// a toolchain is provisioned identically under `run` and in a sandbox
+// session. Managers without a known toolchain keep the historical
+// behavior: no bootstrap steps, no env.
+func runtimeFor(rt manifest.Runtime) (toolchain.Runtime, error) {
 	switch rt.Manager {
 	case "uv":
-		return []string{`command -v uv >/dev/null 2>&1 || curl -LsSf https://astral.sh/uv/install.sh | sh`}
+		// uv also provisions the Python version itself, so it covers
+		// python+uv fully.
+		return toolchain.Lookup("python+uv")
 	}
-	return nil
-}
-
-// toolchainEnv returns env vars applied to every sandbox command for the
-// given runtime. For uv, the project venv lives on the guest disk rather
-// than inside the shared /app mount ("$HOME" expands in the guest).
-func toolchainEnv(rt manifest.Runtime) map[string]string {
-	switch rt.Manager {
-	case "uv":
-		return map[string]string{
-			"UV_PROJECT_ENVIRONMENT": "$HOME/.runanywhere/venv",
-		}
-	}
-	return nil
+	return toolchain.Runtime{Name: "none"}, nil
 }
 
 func portFromURL(raw string) (int, error) {

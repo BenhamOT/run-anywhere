@@ -105,7 +105,21 @@ per-package source of truth — keep it current alongside this summary.
    sandbox preflight/start/exec/logs/list/stop`), the MCP server
    (`internal/mcpserver`, `runanywhere mcp`), and the
    `run-untrusted-repo` Claude Code skill
-   (`.claude/skills/run-untrusted-repo/SKILL.md`).
+   (`.claude/skills/run-untrusted-repo/SKILL.md`). Extended again
+   (2026-07-22) with the agent-execution surface: repo-optional sessions (no repo
+   dir → private scratch workspace at /app, removed with the session),
+   zero-grant sessions (a spec granting nothing — no dir, network,
+   registries, secrets, or ports — starts without the digest ceremony;
+   anything above keeps it), runtime-as-spec (`Spec.Runtime` /
+   `--runtime`, backed by the new shared `internal/toolchain` package
+   that `plan.Build` now also consumes; provisioning runs fixed
+   RunAnywhere-authored commands at boot with install-phase egress),
+   workspace-scoped file transfer over the daemon protocol
+   (write/read/list, symlink-escape safe, 8 MB cap), a `--max-age`
+   lifetime cap, and the `execute_code` MCP tool (the code-interpreter
+   shape: reused zero-grant session, no approval round-trip). Still
+   open on the agent surface: prebuilt per-stack base images, memory/disk
+   caps, save/restore, real signing/notarization.
 4. ⬜ The Linux backend (fastest to iterate on; CI-friendly) — and its secret
    store (`internal/secrets` currently has a darwin keychain impl + stub).
    Worth more than its position suggests: the wedge user's agent is often
@@ -186,9 +200,11 @@ step completes.
    used. `run` itself auto-emits the same prompt when the repo has no
    manifest, so the assistant driving it can draft one inline and re-run.
 3. `internal/plan` — `plan.Build` turns a validated manifest into a `Plan`:
-   toolchain bootstrap steps + env (per package manager — only `uv` so
-   far), install steps, run commands, network policy, and the port parsed
-   from the open URL. Deterministic; no LLM on this path.
+   toolchain bootstrap steps + env (via `internal/toolchain`, the shared
+   runtime-request mapping sessions also consume as `Spec.Runtime`; only
+   `uv` maps from manifests so far), install steps, run commands, network
+   policy, and the port parsed from the open URL. Deterministic; no LLM
+   on this path.
 4. `internal/preflight` — `Render(plan)` is the approval screen; the user
    confirms before anything executes.
 5. `internal/secrets` — per-app keychain lookup, hidden-input prompt for
@@ -218,9 +234,13 @@ docs/session.md, docs/mcpserver.md):
 `internal/session` (persistent sandbox sessions — `runanywhere sandbox
 preflight/start/exec/logs/list/stop`, a detached daemon per session
 holding the VM behind a unix-socket JSON protocol, policy fixed at
-digest-checked approval and never widened by an exec) and
-`internal/mcpserver` (`runanywhere mcp`, the session surface as MCP
-tools over stdio, digest enforced server-side).
+digest-checked approval and never widened by an exec; repo dir optional
+— absent, a scratch workspace is mounted at /app — and zero-grant specs
+start approval-free; the protocol also carries workspace-scoped file
+transfer) and `internal/mcpserver` (`runanywhere mcp`, the session
+surface as MCP tools over stdio, digest enforced server-side for
+anything above zero-grant, plus `execute_code` — run a snippet in a
+reused zero-grant session, the code-interpreter shape).
 
 ### The macOS backend (`internal/sandbox/vz`)
 

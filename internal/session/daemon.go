@@ -8,21 +8,30 @@ import (
 	"io"
 	"net"
 	"os"
+	"path"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
 	"runanywhere/internal/sandbox"
+	"runanywhere/internal/toolchain"
 )
 
 // The wire protocol: a client sends one request JSON object, the daemon
 // answers with a stream of frames on the same connection. Exec output
 // travels as base64 Data frames (output is arbitrary bytes; JSON strings
-// must be UTF-8) and always ends with a Done frame.
+// must be UTF-8) and always ends with a Done frame. File ops are scoped
+// strictly to the workspace mount (the dir at /app) and answer with a
+// single Done frame carrying Data or Files.
 type request struct {
-	Op    string `json:"op"` // "ping", "exec", "stop"
+	Op    string `json:"op"` // "ping", "exec", "stop", "write_file", "read_file", "list_files"
 	Shell string `json:"shell,omitempty"`
+	// Path is workspace-relative, for the file ops.
+	Path string `json:"path,omitempty"`
+	// Data is the content for write_file (base64 over the wire).
+	Data []byte `json:"data,omitempty"`
 }
 
 type frame struct {
@@ -32,10 +41,24 @@ type frame struct {
 	Stream string `json:"stream,omitempty"` // "stdout" or "stderr"
 	Data   []byte `json:"data,omitempty"`
 
+	// Files is a list_files reply.
+	Files []FileEntry `json:"files,omitempty"`
+
 	Done  bool   `json:"done,omitempty"`
 	Exit  int    `json:"exit,omitempty"`
 	Error string `json:"error,omitempty"`
 }
+
+// FileEntry is one row of a list_files reply.
+type FileEntry struct {
+	Name string `json:"name"`
+	Size int64  `json:"size"`
+	Dir  bool   `json:"dir,omitempty"`
+}
+
+// maxFileTransfer bounds a single JSON-framed file transfer. Bigger
+// payloads should move through the repo mount or be split by an exec.
+const maxFileTransfer = 8 << 20
 
 // SecretEnvPrefix marks environment variables the launcher uses to hand
 // secret values to the daemon process: env is inherited, not written to
@@ -78,15 +101,53 @@ func RunDaemon(ctx context.Context, root, name string, backend sandbox.Backend) 
 		os.Unsetenv(key)
 	}
 
+	// The runtime was validated before the daemon spawned; re-resolve it
+	// here for the provisioning steps and env.
+	rt, err := toolchain.Lookup(spec.Runtime)
+	if err != nil {
+		return fail(err)
+	}
+
+	// The workspace mount: the declared repo dir, or a scratch dir that
+	// lives (and dies) with the session when the spec has none.
+	appDir := spec.RepoDir
+	if appDir == "" {
+		appDir = WorkspaceDir(root, name)
+		if err := os.MkdirAll(appDir, 0o755); err != nil {
+			return fail(fmt.Errorf("creating session workspace: %w", err))
+		}
+		st.Workspace = appDir
+	}
+
 	if err := backend.Available(ctx); err != nil {
 		return fail(err)
 	}
 	fmt.Printf("[session %s] booting sandbox (%s)…\n", name, backend.Name())
-	inst, err := backend.Create(ctx, spec.sandboxSpec(secretValues))
+	inst, err := backend.Create(ctx, spec.sandboxSpec(secretValues, appDir))
 	if err != nil {
 		return fail(fmt.Errorf("creating sandbox: %w", err))
 	}
 	defer inst.Close(context.WithoutCancel(ctx))
+
+	// Provision the runtime before any user command. These are fixed,
+	// RunAnywhere-authored commands and run under install-phase egress —
+	// the session's own policy (including a zero-grant deny-all) applies
+	// to everything after.
+	for _, step := range rt.Setup {
+		fmt.Printf("[session %s] provisioning runtime %s: $ %s\n", name, rt.Name, step)
+		code, err := inst.Exec(ctx, sandbox.Command{
+			Shell:           step,
+			AllowRegistries: true,
+			Stdout:          os.Stdout,
+			Stderr:          os.Stderr,
+		})
+		if err != nil {
+			return fail(fmt.Errorf("provisioning runtime %s: %w", rt.Name, err))
+		}
+		if code != 0 {
+			return fail(fmt.Errorf("provisioning runtime %s: %q exited with status %d", rt.Name, step, code))
+		}
+	}
 
 	st.Forwards = map[string]string{}
 	for _, port := range spec.ForwardPorts {
@@ -117,13 +178,15 @@ func RunDaemon(ctx context.Context, root, name string, backend sandbox.Backend) 
 		root:     root,
 		inst:     inst,
 		state:    st,
+		appDir:   appDir,
 		activity: make(chan struct{}, 1),
 		stop:     make(chan struct{}),
 	}
 	go d.acceptLoop(ln)
 
-	// Lifecycle: a stop request, the idle timer, or signal/ctx — first
-	// one wins. The deferred Close tears the VM down on every path.
+	// Lifecycle: a stop request, the idle timer, the lifetime cap, or
+	// signal/ctx — first one wins. The deferred Close tears the VM down
+	// on every path.
 	idle := spec.Idle()
 	var idleCh <-chan time.Time
 	timer := time.NewTimer(24 * time.Hour)
@@ -131,6 +194,12 @@ func RunDaemon(ctx context.Context, root, name string, backend sandbox.Backend) 
 	if idle > 0 {
 		timer.Reset(idle)
 		idleCh = timer.C
+	}
+	var ageCh <-chan time.Time
+	if maxAge := spec.MaxAge(); maxAge > 0 {
+		ageTimer := time.NewTimer(maxAge)
+		defer ageTimer.Stop()
+		ageCh = ageTimer.C
 	}
 	for {
 		select {
@@ -146,6 +215,10 @@ func RunDaemon(ctx context.Context, root, name string, backend sandbox.Backend) 
 			}
 		case <-idleCh:
 			fmt.Printf("[session %s] idle for %s, stopping\n", name, idle)
+			d.shutdown(ln)
+			return nil
+		case <-ageCh:
+			fmt.Printf("[session %s] max lifetime %s reached, stopping\n", name, spec.MaxAge())
 			d.shutdown(ln)
 			return nil
 		case <-d.stop:
@@ -165,6 +238,7 @@ type daemon struct {
 	root     string
 	inst     sandbox.Instance
 	state    *State
+	appDir   string     // host dir mounted at /app: repo dir or scratch workspace
 	execMu   sync.Mutex // one exec at a time; keeps output and firewall transitions ordered
 	activity chan struct{}
 	stopOnce sync.Once
@@ -215,6 +289,12 @@ func (d *daemon) handle(conn net.Conn) {
 		d.stopOnce.Do(func() { close(d.stop) })
 	case "exec":
 		d.execOne(conn, enc, req.Shell)
+	case "write_file":
+		d.writeFile(enc, req.Path, req.Data)
+	case "read_file":
+		d.readFile(enc, req.Path)
+	case "list_files":
+		d.listFiles(enc, req.Path)
 	default:
 		enc.Encode(frame{Done: true, Error: fmt.Sprintf("unknown op %q", req.Op)})
 	}
@@ -256,6 +336,123 @@ func (d *daemon) execOne(conn net.Conn, enc *lockedEncoder, shell string) {
 	}
 	fmt.Printf("(exit %d)\n", code)
 	enc.Encode(f)
+}
+
+// The file ops do host-side IO on the workspace mount — the same bytes
+// the guest sees at /app, without paying an exec round-trip or shell
+// quoting. hostPath is the security boundary: everything below it must
+// stay inside the mount.
+
+func (d *daemon) writeFile(enc *lockedEncoder, rel string, data []byte) {
+	if len(data) > maxFileTransfer {
+		enc.Encode(frame{Done: true, Error: fmt.Sprintf("file exceeds the %d-byte transfer limit — write it in parts or via an exec", maxFileTransfer)})
+		return
+	}
+	full, err := d.hostPath(rel)
+	if err != nil {
+		enc.Encode(frame{Done: true, Error: err.Error()})
+		return
+	}
+	if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+		enc.Encode(frame{Done: true, Error: err.Error()})
+		return
+	}
+	if err := os.WriteFile(full, data, 0o644); err != nil {
+		enc.Encode(frame{Done: true, Error: err.Error()})
+		return
+	}
+	enc.Encode(frame{OK: true, Done: true})
+}
+
+func (d *daemon) readFile(enc *lockedEncoder, rel string) {
+	full, err := d.hostPath(rel)
+	if err != nil {
+		enc.Encode(frame{Done: true, Error: err.Error()})
+		return
+	}
+	if fi, err := os.Stat(full); err == nil && fi.Size() > maxFileTransfer {
+		enc.Encode(frame{Done: true, Error: fmt.Sprintf("file is %d bytes, over the %d-byte transfer limit — read it in parts via an exec", fi.Size(), maxFileTransfer)})
+		return
+	}
+	b, err := os.ReadFile(full)
+	if err != nil {
+		enc.Encode(frame{Done: true, Error: err.Error()})
+		return
+	}
+	enc.Encode(frame{OK: true, Data: b, Done: true})
+}
+
+func (d *daemon) listFiles(enc *lockedEncoder, rel string) {
+	full, err := d.hostPath(rel)
+	if err != nil {
+		enc.Encode(frame{Done: true, Error: err.Error()})
+		return
+	}
+	entries, err := os.ReadDir(full)
+	if err != nil {
+		enc.Encode(frame{Done: true, Error: err.Error()})
+		return
+	}
+	files := make([]FileEntry, 0, len(entries))
+	for _, e := range entries {
+		fe := FileEntry{Name: e.Name(), Dir: e.IsDir()}
+		if info, err := e.Info(); err == nil && !e.IsDir() {
+			fe.Size = info.Size()
+		}
+		files = append(files, fe)
+	}
+	enc.Encode(frame{OK: true, Files: files, Done: true})
+}
+
+// hostPath maps a workspace-relative path onto the host filesystem,
+// refusing anything that would land outside the workspace mount:
+// absolute paths, "..", and symlinks — which guest code can freely plant
+// in /app — whose resolved target lies elsewhere on the host.
+func (d *daemon) hostPath(rel string) (string, error) {
+	if rel == "" {
+		rel = "."
+	}
+	rel = filepath.ToSlash(rel)
+	if path.IsAbs(rel) {
+		return "", fmt.Errorf("path must be relative to the workspace (/app), got %q", rel)
+	}
+	clean := path.Clean(rel)
+	if clean == ".." || strings.HasPrefix(clean, "../") {
+		return "", fmt.Errorf("path %q escapes the workspace", rel)
+	}
+	return resolveUnder(d.appDir, clean)
+}
+
+// resolveUnder resolves rel (cleaned, slash-separated, relative) against
+// root component by component, following symlinks as the host would, and
+// errors if any resolved step leaves root. Components that don't exist
+// yet are appended verbatim — a path that doesn't exist can't be a
+// symlink, and writes create it under the verified prefix.
+func resolveUnder(root, rel string) (string, error) {
+	base, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		return "", err
+	}
+	p := base
+	if rel == "." {
+		return p, nil
+	}
+	parts := strings.Split(rel, "/")
+	for i, part := range parts {
+		p = filepath.Join(p, part)
+		res, err := filepath.EvalSymlinks(p)
+		if errors.Is(err, os.ErrNotExist) {
+			return filepath.Join(append([]string{p}, parts[i+1:]...)...), nil
+		}
+		if err != nil {
+			return "", err
+		}
+		if res != base && !strings.HasPrefix(res, base+string(os.PathSeparator)) {
+			return "", fmt.Errorf("path %q escapes the workspace via a symlink", rel)
+		}
+		p = res
+	}
+	return p, nil
 }
 
 // lockedEncoder serializes concurrent frame writes (stdout and stderr

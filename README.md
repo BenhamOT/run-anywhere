@@ -94,16 +94,31 @@ than promised. Per-package detail:
   The isolation policy — egress allowlist, registry access, forwarded
   ports, secret names, extra env — is declared at `start`, shown on the
   same digest-checked approval flow as `run`, and can never be widened
-  by an individual `exec`. Lifecycle: idle timeout (default 30 min)
-  shuts the VM down; a crashed daemon leaves a state dir that `list`
+  by an individual `exec`. The repo dir is optional: without one the
+  session gets a private scratch workspace at `/app` that is removed
+  with it, and a spec that grants nothing at all — no dir, no network,
+  no registries, no secrets, no forwarded ports — is **zero-grant** and
+  starts without the approval ceremony, because there is nothing a
+  human could meaningfully approve. A `--runtime` (python3, node,
+  python+uv — `internal/toolchain`, the same requests `plan.Build`
+  emits) is provisioned at boot from fixed RunAnywhere-authored
+  commands and grants nothing to the code that runs after. The daemon
+  protocol also carries workspace-scoped file transfer (`write_file`,
+  `read_file`, `list_files`; symlink-escape safe, 8 MB cap). Lifecycle:
+  idle timeout (default 30 min) shuts the VM down, `--max-age` caps
+  total lifetime, a crashed daemon leaves a state dir that `list`
   reports as dead and `stop` reaps. Secret values reach the daemon via
   its process environment only (never disk, never argv). Boot ~11 s
   when the base image is cached; each `exec` ~0.1 s.
 - **MCP server** (`internal/mcpserver`, `runanywhere mcp`) — the session
   surface over the Model Context Protocol (stdio), for Claude Desktop
   and any other MCP client: `preflight`, `sandbox_start`,
-  `sandbox_exec`, `sandbox_logs`, `sandbox_list`, `sandbox_stop`. Same
-  approval contract: `preflight` returns the human-readable summary plus
+  `sandbox_exec`, `sandbox_write_file`, `sandbox_read_file`,
+  `sandbox_list_files`, `sandbox_logs`, `sandbox_list`, `sandbox_stop`,
+  and `execute_code` — the code-interpreter shape: run a snippet in a
+  reused zero-grant session (no network, no secrets, no host access),
+  no approval round-trip needed. Same approval contract for everything
+  above zero-grant: `preflight` returns the human-readable summary plus
   the digest as a tool result, and `sandbox_start` refuses without a
   matching digest. Hand-rolled newline-delimited JSON-RPC 2.0 — no new
   dependencies.
@@ -119,7 +134,9 @@ than promised. Per-package detail:
 Per-package documentation lives in [`docs/`](docs/README.md).
 
 Not built yet (in build order): install-phase registry restriction, the
-Linux rootless backend (and its secret store), Windows.
+Linux rootless backend (and its secret store), Windows. On the agent
+surface: prebuilt per-stack guest base images, per-session memory/disk
+caps and VM save/restore, and real signing/notarization.
 
 ## Install
 

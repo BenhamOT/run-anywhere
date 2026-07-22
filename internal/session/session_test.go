@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -23,21 +24,51 @@ func testSpec(t *testing.T, name string) Spec {
 
 func TestSpecValidate(t *testing.T) {
 	bad := []Spec{
-		{Name: "Work", RepoDir: "/x"},        // uppercase
-		{Name: "wo rk", RepoDir: "/x"},       // space
-		{Name: "-work", RepoDir: "/x"},       // leading hyphen
-		{Name: "../evil", RepoDir: "/x"},     // traversal
-		{Name: "work"},                       // no dir
+		{Name: "Work", RepoDir: "/x"},    // uppercase
+		{Name: "wo rk", RepoDir: "/x"},   // space
+		{Name: "-work", RepoDir: "/x"},   // leading hyphen
+		{Name: "../evil", RepoDir: "/x"}, // traversal
 		{Name: "w", RepoDir: "/x", ForwardPorts: []int{0}},
+		{Name: "w", Runtime: "cobol74"}, // unknown runtime
 	}
 	for _, s := range bad {
 		if err := s.Validate(); err == nil {
 			t.Errorf("Validate(%+v) accepted an invalid spec", s)
 		}
 	}
-	ok := Spec{Name: "work-2", RepoDir: "/x", ForwardPorts: []int{8000}}
-	if err := ok.Validate(); err != nil {
-		t.Errorf("Validate rejected a valid spec: %v", err)
+	ok := []Spec{
+		{Name: "work-2", RepoDir: "/x", ForwardPorts: []int{8000}},
+		{Name: "scratch"}, // repo-less: the daemon creates a workspace
+		{Name: "py", Runtime: "python3"},
+	}
+	for _, s := range ok {
+		if err := s.Validate(); err != nil {
+			t.Errorf("Validate(%+v) rejected a valid spec: %v", s, err)
+		}
+	}
+}
+
+func TestZeroGrant(t *testing.T) {
+	zero := []Spec{
+		{Name: "z"},
+		{Name: "z", Runtime: "python3", SetEnv: map[string]string{"K": "v"}, IdleSeconds: 60, MaxAgeSeconds: 600},
+	}
+	for _, s := range zero {
+		if !s.ZeroGrant() {
+			t.Errorf("ZeroGrant(%+v) = false, want true", s)
+		}
+	}
+	granting := []Spec{
+		{Name: "g", RepoDir: "/x"},
+		{Name: "g", AllowHosts: []string{"example.com"}},
+		{Name: "g", AllowRegistries: true},
+		{Name: "g", SecretNames: []string{"KEY"}},
+		{Name: "g", ForwardPorts: []int{8000}},
+	}
+	for _, s := range granting {
+		if s.ZeroGrant() {
+			t.Errorf("ZeroGrant(%+v) = true, want false", s)
+		}
 	}
 }
 
@@ -57,8 +88,10 @@ func TestSpecDigest(t *testing.T) {
 	renamed := s
 	renamed.Name = "other"
 	renamed.IdleSeconds = 60
+	renamed.MaxAgeSeconds = 3600
+	renamed.Runtime = "python3"
 	if renamed.Digest() != base {
-		t.Error("digest should not cover the name or idle timeout")
+		t.Error("digest should not cover the name, timeouts, or runtime — they grant no capability")
 	}
 }
 
@@ -207,6 +240,141 @@ func TestDaemonIdleTimeout(t *testing.T) {
 	}
 	if backend.Closed == 0 {
 		t.Error("idle shutdown did not close the sandbox instance")
+	}
+}
+
+func TestRepoLessSessionUsesScratchWorkspace(t *testing.T) {
+	spec := Spec{Name: "scratch"}
+	root, backend := startTestDaemon(t, spec)
+
+	want := WorkspaceDir(root, "scratch")
+	if len(backend.Created) != 1 || backend.Created[0].RepoDir != want {
+		t.Fatalf("mounted %q at /app, want the scratch workspace %q", backend.Created[0].RepoDir, want)
+	}
+	if fi, err := os.Stat(want); err != nil || !fi.IsDir() {
+		t.Fatalf("workspace dir was not created: %v", err)
+	}
+	st, err := Ping(root, "scratch")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Workspace != want {
+		t.Errorf("state.Workspace = %q, want %q", st.Workspace, want)
+	}
+
+	// Clean stop removes the workspace with the session.
+	if err := Stop(context.Background(), root, "scratch"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(want); !os.IsNotExist(err) {
+		t.Error("workspace survived a clean stop")
+	}
+}
+
+func TestFileOps(t *testing.T) {
+	spec := Spec{Name: "files"}
+	root, _ := startTestDaemon(t, spec)
+
+	if err := WriteFile(root, "files", "sub/hello.txt", []byte("hi\n")); err != nil {
+		t.Fatal(err)
+	}
+	b, err := ReadFile(root, "files", "sub/hello.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(b) != "hi\n" {
+		t.Errorf("ReadFile = %q", b)
+	}
+	files, err := ListFiles(root, "files", "sub")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(files) != 1 || files[0].Name != "hello.txt" || files[0].Size != 3 || files[0].Dir {
+		t.Errorf("ListFiles = %+v", files)
+	}
+	if files, err := ListFiles(root, "files", ""); err != nil || len(files) != 1 || !files[0].Dir {
+		t.Errorf("ListFiles(root) = %+v, %v", files, err)
+	}
+}
+
+func TestFileOpsStayInsideWorkspace(t *testing.T) {
+	spec := Spec{Name: "jail"}
+	root, _ := startTestDaemon(t, spec)
+
+	for _, p := range []string{"/etc/passwd", "../outside.txt", "a/../../outside.txt"} {
+		if err := WriteFile(root, "jail", p, []byte("x")); err == nil {
+			t.Errorf("WriteFile(%q) escaped the workspace", p)
+		}
+		if _, err := ReadFile(root, "jail", p); err == nil {
+			t.Errorf("ReadFile(%q) escaped the workspace", p)
+		}
+	}
+
+	// A symlink planted inside the workspace (as guest code could do via
+	// /app) must not let a read follow it out onto the host.
+	outside := t.TempDir()
+	secret := filepath.Join(outside, "secret.txt")
+	if err := os.WriteFile(secret, []byte("host data"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ws := WorkspaceDir(root, "jail")
+	if err := os.Symlink(secret, filepath.Join(ws, "link")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ReadFile(root, "jail", "link"); err == nil {
+		t.Error("ReadFile followed a symlink out of the workspace")
+	}
+	if err := os.Symlink(outside, filepath.Join(ws, "dirlink")); err != nil {
+		t.Fatal(err)
+	}
+	if err := WriteFile(root, "jail", "dirlink/planted.txt", []byte("x")); err == nil {
+		t.Error("WriteFile followed a dir symlink out of the workspace")
+	}
+}
+
+func TestRuntimeProvisioning(t *testing.T) {
+	spec := Spec{Name: "rt", Runtime: "python+uv"}
+	root, backend := startTestDaemon(t, spec)
+
+	// The uv setup step ran before ready, with install-phase egress.
+	if len(backend.Execs) != 1 {
+		t.Fatalf("Execs = %d, want 1 provisioning step", len(backend.Execs))
+	}
+	setup := backend.Execs[0]
+	if !strings.Contains(setup.Shell, "astral.sh/uv") || !setup.AllowRegistries {
+		t.Errorf("provisioning exec = %+v, want the uv installer with AllowRegistries", setup)
+	}
+	// The runtime's env rides ExpandEnv for every later command.
+	if got := backend.Created[0].ExpandEnv["UV_PROJECT_ENVIRONMENT"]; got != "$HOME/.runanywhere/venv" {
+		t.Errorf("ExpandEnv[UV_PROJECT_ENVIRONMENT] = %q", got)
+	}
+
+	// User execs still run under the session policy (zero-grant here:
+	// no registries).
+	if _, err := Exec(context.Background(), root, "rt", "echo hi", &bytes.Buffer{}, &bytes.Buffer{}); err != nil {
+		t.Fatal(err)
+	}
+	if got := backend.Execs[len(backend.Execs)-1]; got.AllowRegistries {
+		t.Errorf("user exec ran with AllowRegistries — provisioning must not widen the session policy")
+	}
+}
+
+func TestMaxAgeStopsSession(t *testing.T) {
+	spec := Spec{Name: "aged", MaxAgeSeconds: 1, IdleSeconds: -1}
+	root, backend := startTestDaemon(t, spec)
+
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		if _, err := os.Stat(Dir(root, "aged")); os.IsNotExist(err) {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("session outlived its max age")
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if backend.Closed == 0 {
+		t.Error("max-age shutdown did not close the sandbox instance")
 	}
 }
 

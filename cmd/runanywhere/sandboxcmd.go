@@ -21,15 +21,21 @@ repo (build, test, read the failure, retry) where a VM boot per command
 would be untenable.
 
 Usage:
-  runanywhere sandbox preflight <dir> [policy flags] [--json]
+  runanywhere sandbox preflight [<dir>] [policy flags] [--json]
                                     show the session policy summary + approval digest
-  runanywhere sandbox start <dir> [policy flags] [--name N] [--approved=DIGEST] [--json]
+  runanywhere sandbox start [<dir>] [policy flags] [--name N] [--approved=DIGEST] [--json]
                                     approve and boot a session
   runanywhere sandbox exec <name> -- <command...>
                                     run a command in the session (exit code passes through)
   runanywhere sandbox logs <name> [-n lines]
   runanywhere sandbox list [--json]
   runanywhere sandbox stop <name>
+
+<dir> is optional: without it the session gets a private scratch
+workspace at /app instead of a host checkout. A session that asks for
+nothing — no dir, no network, no registries, no secrets, no forwarded
+ports — is "zero-grant" and starts without the approval step, because
+there is nothing a human could meaningfully approve.
 
 Policy flags (fixed at start, shown at approval, never widened by an exec):
   --allow host1,host2   egress allowlist for every command (default: deny all)
@@ -40,8 +46,11 @@ Policy flags (fixed at start, shown at approval, never widened by an exec):
                         env var; value never touches disk or argv (repeatable)
   --setenv K=V          extra env for every command, $-expanded in the guest
                         (repeatable; never put secret values here)
+  --runtime NAME        toolchain provisioned before any command runs
+                        (python3, node, python+uv; grants no capability)
   --idle DURATION       stop the session after this long without a command
                         (default 30m; 0 disables)
+  --max-age DURATION    hard lifetime cap, active or not (default: none)
 `
 
 // cmdSandbox dispatches the session subcommands.
@@ -72,10 +81,11 @@ func cmdSandbox(ctx context.Context, args []string) error {
 	}
 }
 
-// parseWithDir parses fs over args accepting the single positional <dir>
+// parseWithDir parses fs over args accepting a single positional <dir>
 // either before or after the flags (Go's flag package stops at the first
 // positional, and "sandbox start <dir> --allow …" is what people type).
-func parseWithDir(fs *flag.FlagSet, args []string) (string, error) {
+// With required=false the positional may be absent (repo-less sessions).
+func parseWithDir(fs *flag.FlagSet, args []string, required bool) (string, error) {
 	var dir string
 	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
 		dir, args = args[0], args[1:]
@@ -86,9 +96,12 @@ func parseWithDir(fs *flag.FlagSet, args []string) (string, error) {
 	switch {
 	case dir == "" && fs.NArg() == 1:
 		dir = fs.Arg(0)
-	case dir != "" && fs.NArg() == 0:
+	case fs.NArg() == 0:
 	default:
-		return "", fmt.Errorf("exactly one <dir> argument expected")
+		return "", fmt.Errorf("at most one <dir> argument expected")
+	}
+	if required && dir == "" {
+		return "", fmt.Errorf("missing argument")
 	}
 	return dir, nil
 }
@@ -99,7 +112,9 @@ func specFlags(fs *flag.FlagSet) func(dir string) (session.Spec, error) {
 	name := fs.String("name", "work", "session name")
 	allow := fs.String("allow", "", "comma-separated egress allowlist")
 	registries := fs.Bool("registries", false, "allow package-registry egress for the whole session")
+	runtime := fs.String("runtime", "", "toolchain to provision before any command runs (python3, node, python+uv)")
 	idle := fs.Duration("idle", session.DefaultIdle, "idle shutdown timeout (0 disables)")
+	maxAge := fs.Duration("max-age", 0, "hard lifetime cap regardless of activity (0 = none)")
 	var forwards intList
 	fs.Var(&forwards, "forward", "guest port to forward to localhost (repeatable)")
 	var secretNames stringList
@@ -108,19 +123,24 @@ func specFlags(fs *flag.FlagSet) func(dir string) (session.Spec, error) {
 	fs.Var(&setenv, "setenv", "K=V env for every command, $-expanded in the guest (repeatable)")
 
 	return func(dir string) (session.Spec, error) {
-		abs, err := filepath.Abs(dir)
-		if err != nil {
-			return session.Spec{}, err
-		}
-		if fi, err := os.Stat(abs); err != nil || !fi.IsDir() {
-			return session.Spec{}, fmt.Errorf("%s is not a directory — sessions run on a local checkout", dir)
+		abs := ""
+		if dir != "" {
+			var err error
+			if abs, err = filepath.Abs(dir); err != nil {
+				return session.Spec{}, err
+			}
+			if fi, err := os.Stat(abs); err != nil || !fi.IsDir() {
+				return session.Spec{}, fmt.Errorf("%s is not a directory — sessions run on a local checkout (or omit <dir> for a scratch workspace)", dir)
+			}
 		}
 		spec := session.Spec{
 			Name:            *name,
 			RepoDir:         abs,
+			Runtime:         *runtime,
 			AllowRegistries: *registries,
 			ForwardPorts:    forwards,
 			SecretNames:     secretNames,
+			MaxAgeSeconds:   int(maxAge.Seconds()),
 		}
 		if *allow != "" {
 			for _, h := range strings.Split(*allow, ",") {
@@ -152,20 +172,26 @@ func specFlags(fs *flag.FlagSet) func(dir string) (session.Spec, error) {
 // sessionPreflight is the JSON counterpart of Spec.Render — same facts,
 // plus the digest `start --approved` checks. Shared by the CLI and MCP.
 type sessionPreflight struct {
-	Spec    session.Spec `json:"spec"`
-	Digest  string       `json:"digest"`
-	Summary string       `json:"summary"`
+	Spec   session.Spec `json:"spec"`
+	Digest string       `json:"digest"`
+	// ZeroGrant means the policy asks for nothing approvable, so
+	// StartCommand needs no --approved digest.
+	ZeroGrant bool   `json:"zero_grant"`
+	Summary   string `json:"summary"`
 	// StartCommand boots the session after approval, no terminal needed.
 	StartCommand string `json:"start_command"`
 }
 
 func makeSessionPreflight(spec session.Spec) sessionPreflight {
-	var flags []string
+	flags := []string{"--name " + spec.Name}
 	if len(spec.AllowHosts) > 0 {
 		flags = append(flags, "--allow "+strings.Join(spec.AllowHosts, ","))
 	}
 	if spec.AllowRegistries {
 		flags = append(flags, "--registries")
+	}
+	if spec.Runtime != "" {
+		flags = append(flags, "--runtime "+spec.Runtime)
 	}
 	for _, p := range spec.ForwardPorts {
 		flags = append(flags, fmt.Sprintf("--forward %d", p))
@@ -173,12 +199,20 @@ func makeSessionPreflight(spec session.Spec) sessionPreflight {
 	for _, s := range spec.SecretNames {
 		flags = append(flags, "--secret "+s)
 	}
+	// Zero-grant specs need no digest on start; everything else does.
+	if !spec.ZeroGrant() {
+		flags = append(flags, "--approved="+spec.Digest())
+	}
+	cmd := "runanywhere sandbox start " + strings.Join(flags, " ")
+	if spec.RepoDir != "" {
+		cmd += " " + spec.RepoDir
+	}
 	return sessionPreflight{
-		Spec:    spec,
-		Digest:  spec.Digest(),
-		Summary: spec.Render(),
-		StartCommand: fmt.Sprintf("runanywhere sandbox start --name %s %s --approved=%s %s",
-			spec.Name, strings.Join(flags, " "), spec.Digest(), spec.RepoDir),
+		Spec:         spec,
+		Digest:       spec.Digest(),
+		ZeroGrant:    spec.ZeroGrant(),
+		Summary:      spec.Render(),
+		StartCommand: cmd,
 	}
 }
 
@@ -186,9 +220,9 @@ func cmdSandboxPreflight(args []string) error {
 	fs := flag.NewFlagSet("sandbox preflight", flag.ExitOnError)
 	build := specFlags(fs)
 	jsonOut := fs.Bool("json", false, "emit machine-readable JSON")
-	dir, err := parseWithDir(fs, args)
+	dir, err := parseWithDir(fs, args, false)
 	if err != nil {
-		return fmt.Errorf("usage: runanywhere sandbox preflight [flags] <dir>: %w", err)
+		return fmt.Errorf("usage: runanywhere sandbox preflight [flags] [<dir>]: %w", err)
 	}
 	spec, err := build(dir)
 	if err != nil {
@@ -204,7 +238,12 @@ func cmdSandboxPreflight(args []string) error {
 	fmt.Print(pf.Summary)
 	fmt.Println()
 	fmt.Printf("Session digest  %s\n\n", pf.Digest)
-	fmt.Println("Nothing was booted. After a human approves the summary above:")
+	if pf.ZeroGrant {
+		fmt.Println("This policy is zero-grant — no network, no secrets, no host access —")
+		fmt.Println("so `sandbox start` needs no approval digest:")
+	} else {
+		fmt.Println("Nothing was booted. After a human approves the summary above:")
+	}
 	fmt.Printf("\n  %s\n", pf.StartCommand)
 	return nil
 }
@@ -214,9 +253,9 @@ func cmdSandboxStart(ctx context.Context, args []string) error {
 	build := specFlags(fs)
 	approved := fs.String("approved", "", "digest from `sandbox preflight`, standing in for the interactive prompt")
 	jsonOut := fs.Bool("json", false, "emit the session state as JSON once ready")
-	dir, err := parseWithDir(fs, args)
+	dir, err := parseWithDir(fs, args, false)
 	if err != nil {
-		return fmt.Errorf("usage: runanywhere sandbox start [flags] <dir>: %w", err)
+		return fmt.Errorf("usage: runanywhere sandbox start [flags] [<dir>]: %w", err)
 	}
 	spec, err := build(dir)
 	if err != nil {
@@ -224,11 +263,16 @@ func cmdSandboxStart(ctx context.Context, args []string) error {
 	}
 
 	digest := spec.Digest()
-	if *approved != "" {
+	switch {
+	case *approved != "":
 		if *approved != digest {
 			return fmt.Errorf("approved digest does not match this session policy (approved %s, policy is %s) — the policy changed since it was shown; run `runanywhere sandbox preflight` again and re-approve", *approved, digest)
 		}
-	} else {
+	case spec.ZeroGrant():
+		// Nothing a human could meaningfully approve: no network, no
+		// secrets, no host state beyond a folder RunAnywhere creates.
+		fmt.Fprintln(os.Stderr, "Zero-grant session (no network, no secrets, no host access) — starting without approval.")
+	default:
 		fmt.Println()
 		fmt.Print(spec.Render())
 		fmt.Println()
@@ -242,7 +286,7 @@ func cmdSandboxStart(ctx context.Context, args []string) error {
 		}
 	}
 
-	secretValues, err := session.ResolveSecrets(secrets.NewStore(), session.LocalAppID(spec.RepoDir), spec.SecretNames)
+	secretValues, err := session.ResolveSecrets(secrets.NewStore(), spec.AppID(), spec.SecretNames)
 	if err != nil {
 		return err
 	}
@@ -298,7 +342,7 @@ func cmdSandboxExec(ctx context.Context, args []string) error {
 func cmdSandboxLogs(args []string) error {
 	fs := flag.NewFlagSet("sandbox logs", flag.ExitOnError)
 	n := fs.Int("n", 200, "trailing lines to show (0 = all)")
-	name, err := parseWithDir(fs, args)
+	name, err := parseWithDir(fs, args, true)
 	if err != nil {
 		return fmt.Errorf("usage: runanywhere sandbox logs [-n lines] <name>: %w", err)
 	}
@@ -341,7 +385,11 @@ func cmdSandboxList(args []string) error {
 		return nil
 	}
 	for _, in := range infos {
-		line := fmt.Sprintf("%-16s %-9s %s", in.State.Spec.Name, in.Live, in.State.Spec.RepoDir)
+		where := in.State.Spec.RepoDir
+		if where == "" {
+			where = "(scratch workspace)"
+		}
+		line := fmt.Sprintf("%-16s %-9s %s", in.State.Spec.Name, in.Live, where)
 		if in.Uptime != "" {
 			line += "  up " + in.Uptime
 		}

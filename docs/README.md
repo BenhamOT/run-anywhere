@@ -10,6 +10,7 @@ its public surface, and the invariants it upholds. The flow of a
 | [manifest](manifest.md) | `runanywhere.md` → validated `Manifest` struct |
 | [genmanifest](genmanifest.md) | Repo without a manifest → keyless drafting prompt for an external AI assistant |
 | [plan](plan.md) | `Manifest` → deterministic execution `Plan` |
+| [toolchain](toolchain.md) | Runtime requests (python3, node, python+uv) shared by plan and sessions |
 | [preflight](preflight.md) | `Plan` → human-readable approval screen |
 | [secrets](secrets.md) | Per-app secret storage in the OS keychain |
 | [sandbox](sandbox.md) | The isolation-backend interface every platform implements |
@@ -17,9 +18,8 @@ its public surface, and the invariants it upholds. The flow of a
 | [sandbox/sandboxtest](sandbox-sandboxtest.md) | In-memory fake backend for tests |
 | [orchestrator](orchestrator.md) | Executes a `Plan` against any backend |
 
-Two packages serve the agent-integration surface
-([AGENT-INTEGRATION.md](../AGENT-INTEGRATION.md)) rather than the `run`
-flow:
+Two packages serve the agent surface (sessions and MCP; see the README's
+Status section) rather than the `run` flow:
 
 | Package | Role |
 | --- | --- |

@@ -11,18 +11,36 @@ parts (daemon, lifecycle, policy) live there, protocol-agnostic.
 | Tool | Maps to |
 | --- | --- |
 | `preflight` | `Spec.Render()` + `Spec.Digest()` — no side effects |
-| `sandbox_start` | digest check, `session.ResolveSecrets`, `session.Start` |
+| `sandbox_start` | digest check (waived for zero-grant), `session.ResolveSecrets`, `session.Start` |
 | `sandbox_exec` | `session.Exec` with a timeout and a 64 KB output tail |
+| `sandbox_write_file` | `session.WriteFile` — workspace-relative, base64 for binary |
+| `sandbox_read_file` | `session.ReadFile` — binary comes back base64-marked |
+| `sandbox_list_files` | `session.ListFiles` — one directory, non-recursive |
 | `sandbox_logs` | `session.Logs` |
 | `sandbox_list` | `session.List` |
 | `sandbox_stop` | `session.Stop` |
+| `execute_code` | the composed interpreter shape (below) |
 
 The approval contract is identical to the CLI's and enforced
 server-side: `preflight` returns the human-readable summary plus the
 digest as a tool result (its description instructs the model to show the
 summary verbatim and get explicit approval), and `sandbox_start` refuses
-any digest that doesn't match the policy it was given. A model cannot
-skip the human: inventing a digest fails closed.
+any digest that doesn't match the policy it was given — or, absent a
+digest, any policy that isn't zero-grant. A model cannot skip the human:
+inventing a digest fails closed, and the only approval-free start is a
+spec granting nothing (no repo dir, no network, no registries, no
+secrets, no forwarded ports — `Spec.ZeroGrant()`).
+
+## execute_code
+
+`execute_code(runtime, code)` is the code-interpreter shape MCP clients
+already know how to use: start (or reuse) the zero-grant session named
+`exec-<runtime>`, write the snippet into its scratch workspace, exec the
+runtime's file runner (`internal/toolchain`), return the output tail.
+Because the session is zero-grant, no digest round-trip is needed; the
+first call in a while pays the VM boot, later calls reuse the running
+session until its idle timeout. The granular session tools remain for
+coding agents running longer loops or needing approved grants.
 
 ## Protocol layer
 

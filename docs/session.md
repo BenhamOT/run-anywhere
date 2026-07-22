@@ -10,16 +10,27 @@ instead of paying a VM boot per command. This is the engine behind
 A session is a **fixed, user-approved policy** (`Spec`) plus a daemon
 process owning one `sandbox.Instance`:
 
-- `Spec` — name, repo dir (mounted read-write at `/app`), egress
-  allowlist, whether package registries are reachable
-  (`AllowRegistries`, session-wide — the install/run phase split doesn't
-  exist in an interactive session, so registry access is a declared,
-  approved property instead), forwarded guest ports, secret *names*,
-  extra `$`-expanded env, idle timeout.
+- `Spec` — name, optional repo dir (mounted read-write at `/app`; when
+  absent the daemon creates a private scratch **workspace** under the
+  session dir and mounts that instead — it lives and dies with the
+  session), optional runtime (a toolchain from `internal/toolchain`
+  provisioned before any command), egress allowlist, whether package
+  registries are reachable (`AllowRegistries`, session-wide — the
+  install/run phase split doesn't exist in an interactive session, so
+  registry access is a declared, approved property instead), forwarded
+  guest ports, secret *names*, extra `$`-expanded env, idle timeout,
+  and an optional hard lifetime cap (`MaxAgeSeconds`).
 - `Spec.Digest()` — sha256 over the approval-relevant fields (everything
-  except name and idle timeout), mirroring `plan.Digest`: `sandbox
-  preflight` reports it, the human approves the rendered summary,
-  `sandbox start --approved=<digest>` refuses on mismatch.
+  except name, timeouts, and runtime — those grant no capability),
+  mirroring `plan.Digest`: `sandbox preflight` reports it, the human
+  approves the rendered summary, `sandbox start --approved=<digest>`
+  refuses on mismatch.
+- `Spec.ZeroGrant()` — true when the spec asks for nothing a human
+  could meaningfully approve: no repo dir, no egress, no registries, no
+  secrets, no forwarded ports. Zero-grant sessions start **without the
+  digest ceremony** (CLI and MCP alike); anything above zero-grant
+  keeps it in full. This is what makes the code-interpreter shape
+  (`execute_code` over MCP) a single tool call.
 - `Spec.Render()` — the human approval summary; the session counterpart
   of `preflight.Render` and the single source of what a human sees.
 
@@ -30,25 +41,40 @@ process owning one `sandbox.Instance`:
   state.json              overridable via RUNANYWHERE_SESSION_ROOT
   daemon.sock             (keep it short: unix socket paths cap ~104 bytes)
   session.log
+  workspace/              only for repo-less sessions: the dir at /app
 ```
 
 `Start` (launch.go) claims the name (reaping a stale dir whose pid is
 dead), writes `state.json`, and spawns the same binary as a detached
 process — hidden `sandbox-daemon` command — with stdout/stderr pointed
 at `session.log`, then polls state + socket until ready, streaming boot
-progress. `RunDaemon` (daemon.go) boots the VM, forwards ports, then
-serves a JSON-lines protocol on the unix socket: one request per
-connection (`ping`, `exec`, `stop`), exec output streamed back as
-base64 frames ending in a `done` frame with the exit code. Clients
-(client.go) are used by both `cmd/runanywhere` and `internal/mcpserver`.
+progress. `RunDaemon` (daemon.go) creates the workspace if needed,
+boots the VM, provisions the spec's runtime (fixed, RunAnywhere-authored
+setup commands run with install-phase egress — the session's own policy,
+including a zero-grant deny-all, applies to everything after), forwards
+ports, then serves a JSON-lines protocol on the unix socket: one request
+per connection (`ping`, `exec`, `stop`, `write_file`, `read_file`,
+`list_files`), exec output streamed back as base64 frames ending in a
+`done` frame with the exit code. Clients (client.go) are used by both
+`cmd/runanywhere` and `internal/mcpserver`.
+
+The file ops are host-side IO on the workspace mount — the same bytes
+the guest sees at `/app` — capped at 8 MB per transfer and scoped
+strictly to the mount: absolute paths, `..`, and symlinks whose resolved
+target lies outside (guest code can plant those in `/app`) are refused
+by `hostPath`/`resolveUnder`, which resolve component by component.
 
 ## Lifecycle
 
 - **Idle timeout** — no client activity for `Idle()` (default 30 min)
   and the daemon tears the VM down and removes the session dir.
+- **Max age** — `MaxAge()` > 0 caps total lifetime regardless of
+  activity (default: none) — the ceiling on "agents can spin up VMs
+  freely".
 - **Clean stop** — `stop` op; daemon closes the instance and removes its
   dir entirely. Nothing survives a cleanly stopped session (sessions
-  have no data mounts; the repo dir itself is the shared state).
+  have no data mounts; the repo dir — or the scratch workspace, deleted
+  with the session dir — is the only shared state).
 - **Crash** — the state dir remains with a dead pid; `List` reports it
   `dead`, `Stop` reaps it, and `Start` on the same name reclaims it.
 - **Client disconnect mid-exec** — the daemon cancels the exec (the
@@ -58,11 +84,18 @@ base64 frames ending in a `done` frame with the exit code. Clients
 
 - An `exec` can never widen the policy: every exec runs with the spec's
   `AllowRegistries` and the instance's allowlist, decided at approval
-  time. There is no per-exec network escape hatch, by design.
+  time. There is no per-exec network escape hatch, by design. Runtime
+  provisioning happens once at boot, before the socket serves — it is
+  not an exec and takes no agent input.
+- A zero-grant session can never be escalated after start; an agent
+  that wants network or secrets must preflight a new spec and get it
+  approved.
 - Secret **values** exist only in memory and in the daemon's process
   environment at spawn (`RUNANYWHERE_SECRET_<NAME>`, consumed and unset
   immediately) — never in `state.json`, argv, or the log. Only names are
   recorded.
+- File ops never reach outside the workspace mount (see above); they
+  are the only host-side file access the daemon performs for clients.
 - One exec at a time per session (`execMu`): keeps output coherent and
   the vz backend's install→run firewall transition unraced.
 - `state.json` writes are atomic (tmp + rename) so polling clients never

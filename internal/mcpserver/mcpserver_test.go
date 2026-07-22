@@ -81,6 +81,8 @@ func TestInitializeAndToolsList(t *testing.T) {
 	want := map[string]bool{
 		"preflight": false, "sandbox_start": false, "sandbox_exec": false,
 		"sandbox_logs": false, "sandbox_list": false, "sandbox_stop": false,
+		"sandbox_write_file": false, "sandbox_read_file": false,
+		"sandbox_list_files": false, "execute_code": false,
 	}
 	for _, tl := range tools {
 		want[tl.(map[string]any)["name"].(string)] = true
@@ -130,6 +132,67 @@ func TestStartRejectsWrongDigest(t *testing.T) {
 	}
 	if !strings.Contains(text, "digest") {
 		t.Errorf("error should explain the digest mismatch: %s", text)
+	}
+}
+
+func TestStartAboveZeroGrantRequiresApproval(t *testing.T) {
+	t.Setenv("RUNANYWHERE_SESSION_ROOT", t.TempDir())
+	h := newHarness(t)
+
+	// A repo dir is a grant; without an approved digest, start refuses.
+	text, isErr := resultText(t, h.call(1, "tools/call", map[string]any{
+		"name": "sandbox_start",
+		"arguments": map[string]any{
+			"repo_dir": t.TempDir(),
+		},
+	}))
+	if !isErr {
+		t.Fatalf("start of a granting policy without approval must fail, got: %s", text)
+	}
+	if !strings.Contains(text, "approval") {
+		t.Errorf("error should point at the approval flow: %s", text)
+	}
+}
+
+func TestPreflightZeroGrantNeedsNoDigest(t *testing.T) {
+	t.Setenv("RUNANYWHERE_SESSION_ROOT", t.TempDir())
+	h := newHarness(t)
+
+	text, isErr := resultText(t, h.call(1, "tools/call", map[string]any{
+		"name":      "preflight",
+		"arguments": map[string]any{"runtime": "python3"},
+	}))
+	if isErr {
+		t.Fatalf("zero-grant preflight errored: %s", text)
+	}
+	if !strings.Contains(text, "zero-grant") || strings.Contains(text, "Approval digest") {
+		t.Errorf("zero-grant preflight should skip the digest ceremony:\n%s", text)
+	}
+}
+
+func TestFileToolsNeedRunningSession(t *testing.T) {
+	t.Setenv("RUNANYWHERE_SESSION_ROOT", t.TempDir())
+	h := newHarness(t)
+
+	text, isErr := resultText(t, h.call(1, "tools/call", map[string]any{
+		"name":      "sandbox_read_file",
+		"arguments": map[string]any{"name": "ghost", "path": "x.txt"},
+	}))
+	if !isErr || !strings.Contains(text, "not running") {
+		t.Errorf("read_file on a dead session = %q (isError=%v)", text, isErr)
+	}
+}
+
+func TestExecuteCodeRejectsUnknownRuntime(t *testing.T) {
+	t.Setenv("RUNANYWHERE_SESSION_ROOT", t.TempDir())
+	h := newHarness(t)
+
+	text, isErr := resultText(t, h.call(1, "tools/call", map[string]any{
+		"name":      "execute_code",
+		"arguments": map[string]any{"code": "print(1)", "runtime": "cobol74"},
+	}))
+	if !isErr || !strings.Contains(text, "unknown runtime") {
+		t.Errorf("execute_code with a bogus runtime = %q (isError=%v)", text, isErr)
 	}
 }
 

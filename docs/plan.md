@@ -27,8 +27,8 @@ approvals and breaks agent consumers.
 
 | Field | Meaning |
 | --- | --- |
-| `ToolchainSteps` | Commands that bootstrap the language toolchain in a fresh guest (e.g. install `uv`), derived per package manager. Idempotent, so prebuilt base images can skip them later. |
-| `ToolchainEnv` | Env applied to every sandbox command. Used to keep toolchain state (venvs, caches) on the guest's own disk — e.g. `UV_PROJECT_ENVIRONMENT=$HOME/.runanywhere/venv` — because heavy small-file IO on the shared virtio-fs mount is slow and flaky. |
+| `ToolchainSteps` | Commands that bootstrap the language toolchain in a fresh guest (e.g. install `uv`). Derived by mapping the manifest's package manager onto a shared runtime request (`internal/toolchain`) — the same one sandbox sessions consume as `Spec.Runtime`. Idempotent, so prebuilt base images can skip them later. |
+| `ToolchainEnv` | Env applied to every sandbox command, from the same `toolchain.Runtime`. Used to keep toolchain state (venvs, caches) on the guest's own disk — e.g. `UV_PROJECT_ENVIRONMENT=$HOME/.runanywhere/venv` — because heavy small-file IO on the shared virtio-fs mount is slow and flaky. |
 | `InstallSteps` | The manifest's install commands, run with registry network access. |
 | `RunCommands` | The manifest's run commands; the last one is the foreground server. |
 | `Secrets`, `DataDirs`, `Network` | Passed through from the manifest; `Network.AllowRegistries` starts false — the orchestrator flips it on per install command only. |
@@ -36,6 +36,7 @@ approvals and breaks agent consumers.
 
 ## Extending
 
-Support for a new package manager means new cases in `toolchainSteps`
-and `toolchainEnv` — only `uv` exists so far. Keep steps idempotent and
-keep toolchain state off the `/app` mount.
+Support for a new package manager means a new case in `runtimeFor`
+mapping it onto an `internal/toolchain` runtime (adding one there if
+needed) — only `uv` exists so far. Keep setup steps idempotent and keep
+toolchain state off the `/app` mount.
