@@ -29,7 +29,10 @@ func TestSpecValidate(t *testing.T) {
 		{Name: "-work", RepoDir: "/x"},   // leading hyphen
 		{Name: "../evil", RepoDir: "/x"}, // traversal
 		{Name: "w", RepoDir: "/x", ForwardPorts: []int{0}},
-		{Name: "w", Runtime: "cobol74"}, // unknown runtime
+		{Name: "w", Runtime: "cobol74"},                                      // unknown runtime
+		{Name: "w", Runtime: "bash", Packages: []string{"x"}},                // no package manager
+		{Name: "w", Runtime: "python3", Packages: []string{"; rm -rf /"}},    // unsafe name
+		{Name: "w", Runtime: "python3", Packages: []string{"--index-url=x"}}, // flag smuggling
 	}
 	for _, s := range bad {
 		if err := s.Validate(); err == nil {
@@ -40,6 +43,7 @@ func TestSpecValidate(t *testing.T) {
 		{Name: "work-2", RepoDir: "/x", ForwardPorts: []int{8000}},
 		{Name: "scratch"}, // repo-less: the daemon creates a workspace
 		{Name: "py", Runtime: "python3"},
+		{Name: "py-pkgs", Runtime: "python3", Packages: []string{"requests", "numpy==2.1"}},
 	}
 	for _, s := range ok {
 		if err := s.Validate(); err != nil {
@@ -62,6 +66,7 @@ func TestZeroGrant(t *testing.T) {
 		{Name: "g", RepoDir: "/x"},
 		{Name: "g", AllowHosts: []string{"example.com"}},
 		{Name: "g", AllowRegistries: true},
+		{Name: "g", Runtime: "python3", Packages: []string{"requests"}},
 		{Name: "g", SecretNames: []string{"KEY"}},
 		{Name: "g", ForwardPorts: []int{8000}},
 	}
@@ -85,6 +90,13 @@ func TestSpecDigest(t *testing.T) {
 		t.Error("digest ignored an allowlist change")
 	}
 
+	withPkgs := s
+	withPkgs.Runtime = "python3"
+	withPkgs.Packages = []string{"requests"}
+	if withPkgs.Digest() == base {
+		t.Error("digest ignored a package change — packages are a grant")
+	}
+
 	renamed := s
 	renamed.Name = "other"
 	renamed.IdleSeconds = 60
@@ -99,8 +111,10 @@ func TestSpecRenderShowsPolicy(t *testing.T) {
 	s := testSpec(t, "work")
 	s.SecretNames = []string{"ANTHROPIC_API_KEY"}
 	s.ForwardPorts = []int{8000}
+	s.Runtime = "python3"
+	s.Packages = []string{"requests", "numpy"}
 	out := s.Render()
-	for _, want := range []string{"api.anthropic.com", "package registries", "ANTHROPIC_API_KEY", "8000", s.RepoDir} {
+	for _, want := range []string{"api.anthropic.com", "package registries", "ANTHROPIC_API_KEY", "8000", s.RepoDir, "requests, numpy", "pip"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("Render() missing %q:\n%s", want, out)
 		}
@@ -356,6 +370,57 @@ func TestRuntimeProvisioning(t *testing.T) {
 	}
 	if got := backend.Execs[len(backend.Execs)-1]; got.AllowRegistries {
 		t.Errorf("user exec ran with AllowRegistries — provisioning must not widen the session policy")
+	}
+}
+
+func TestPackagesInstallAtBoot(t *testing.T) {
+	spec := Spec{Name: "pkgs", Runtime: "python3", Packages: []string{"requests"}}
+	root, backend := startTestDaemon(t, spec)
+
+	// The approved package list installed before ready, with
+	// install-phase egress, via the runtime's package manager.
+	if len(backend.Execs) != 1 {
+		t.Fatalf("Execs = %d, want 1 install step", len(backend.Execs))
+	}
+	install := backend.Execs[0]
+	if !strings.Contains(install.Shell, "pip3 install") || !strings.Contains(install.Shell, "'requests'") || !install.AllowRegistries {
+		t.Errorf("install exec = %+v, want pip3 with AllowRegistries", install)
+	}
+
+	// Later user execs still run under the session policy (no registries
+	// here — the boot-time install did not widen anything).
+	if _, err := Exec(context.Background(), root, "pkgs", "echo hi", &bytes.Buffer{}, &bytes.Buffer{}); err != nil {
+		t.Fatal(err)
+	}
+	if got := backend.Execs[len(backend.Execs)-1]; got.AllowRegistries {
+		t.Error("user exec ran with AllowRegistries after a boot-time package install")
+	}
+}
+
+func TestInstallNeedsRegistryGrant(t *testing.T) {
+	spec := Spec{Name: "noreg", Runtime: "python3", RepoDir: t.TempDir()}
+	root, _ := startTestDaemon(t, spec)
+
+	_, err := Install(context.Background(), root, "noreg", []string{"requests"}, &bytes.Buffer{}, &bytes.Buffer{})
+	if err == nil || !strings.Contains(err.Error(), "registr") {
+		t.Fatalf("Install without --registries must refuse with an actionable error, got %v", err)
+	}
+}
+
+func TestInstallInRegistrySession(t *testing.T) {
+	spec := Spec{Name: "reg", Runtime: "python3", RepoDir: t.TempDir(), AllowRegistries: true}
+	root, backend := startTestDaemon(t, spec)
+
+	code, err := Install(context.Background(), root, "reg", []string{"requests"}, &bytes.Buffer{}, &bytes.Buffer{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if code != 0 {
+		t.Fatalf("exit = %d", code)
+	}
+	got := backend.Execs[len(backend.Execs)-1]
+	if !strings.Contains(got.Shell, "pip3 install") || !strings.Contains(got.Shell, "'requests'") {
+		t.Errorf("install exec = %+v", got)
 	}
 }
 

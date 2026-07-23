@@ -24,7 +24,7 @@ func newHarness(t *testing.T) *harness {
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	go func() {
-		New("test").Serve(ctx, inR, outW)
+		New("test", io.Discard).Serve(ctx, inR, outW)
 		close(done)
 	}()
 	t.Cleanup(func() {
@@ -83,6 +83,7 @@ func TestInitializeAndToolsList(t *testing.T) {
 		"sandbox_logs": false, "sandbox_list": false, "sandbox_stop": false,
 		"sandbox_write_file": false, "sandbox_read_file": false,
 		"sandbox_list_files": false, "execute_code": false,
+		"install_packages": false,
 	}
 	for _, tl := range tools {
 		want[tl.(map[string]any)["name"].(string)] = true
@@ -113,6 +114,58 @@ func TestPreflightReturnsSummaryAndDigest(t *testing.T) {
 		if !strings.Contains(text, want) {
 			t.Errorf("preflight result missing %q:\n%s", want, text)
 		}
+	}
+}
+
+func TestPreflightShowsProposedPackages(t *testing.T) {
+	t.Setenv("RUNANYWHERE_SESSION_ROOT", t.TempDir())
+	h := newHarness(t)
+
+	text, isErr := resultText(t, h.call(1, "tools/call", map[string]any{
+		"name": "preflight",
+		"arguments": map[string]any{
+			"runtime":  "python3",
+			"packages": []string{"requests", "numpy==2.1"},
+		},
+	}))
+	if isErr {
+		t.Fatalf("preflight errored: %s", text)
+	}
+	// Packages are a grant: the summary must name them and the digest
+	// ceremony must apply even without any other grant.
+	for _, want := range []string{"requests, numpy==2.1", "pip", "Approval digest", "sha256:"} {
+		if !strings.Contains(text, want) {
+			t.Errorf("preflight result missing %q:\n%s", want, text)
+		}
+	}
+}
+
+func TestPreflightRejectsUnsafePackages(t *testing.T) {
+	t.Setenv("RUNANYWHERE_SESSION_ROOT", t.TempDir())
+	h := newHarness(t)
+
+	text, isErr := resultText(t, h.call(1, "tools/call", map[string]any{
+		"name": "preflight",
+		"arguments": map[string]any{
+			"runtime":  "python3",
+			"packages": []string{"--index-url=https://evil.example"},
+		},
+	}))
+	if !isErr || !strings.Contains(text, "invalid package") {
+		t.Errorf("unsafe package accepted: %q (isError=%v)", text, isErr)
+	}
+}
+
+func TestInstallPackagesNeedsRunningSession(t *testing.T) {
+	t.Setenv("RUNANYWHERE_SESSION_ROOT", t.TempDir())
+	h := newHarness(t)
+
+	text, isErr := resultText(t, h.call(1, "tools/call", map[string]any{
+		"name":      "install_packages",
+		"arguments": map[string]any{"name": "ghost", "packages": []string{"requests"}},
+	}))
+	if !isErr || !strings.Contains(text, "not running") {
+		t.Errorf("install_packages on a dead session = %q (isError=%v)", text, isErr)
 	}
 }
 

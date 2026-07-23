@@ -28,7 +28,13 @@ capped to bound decompression bombs.
 
 ## Where it's used
 
-`cmd/runanywhere` calls it from `resolveSource` for `run` and `generate`.
-Local directory targets bypass this package entirely and are used in
-place. Fetched repos land in the user cache dir
-(`~/Library/Caches/runanywhere/src/<owner>-<repo>` on macOS).
+`cmd/runanywhere` calls it from `resolveTarget` when `sandbox
+preflight`/`start` is given a github.com URL instead of a local dir, and
+`internal/mcpserver` does the same for a URL-shaped `repo_dir`. To keep
+a mistyped path from turning into a network fetch, both only attempt URL
+parsing when the argument explicitly mentions `github.com`. Local
+directory targets bypass this package entirely and are used in place.
+Fetched repos land in the user cache dir
+(`~/Library/Caches/runanywhere/src/<owner>-<repo>` on macOS). Note that
+`Download` replaces the destination dir, so anything written into a
+fetched checkout is lost on the next fetch of the same repo.

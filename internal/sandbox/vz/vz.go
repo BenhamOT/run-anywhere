@@ -17,7 +17,7 @@
 // Egress policy: when execution transitions from install (registry
 // access) to run, the backend applies a deny-by-default nftables policy
 // inside the guest (firewall.go) — loopback, established flows, DNS to
-// the NAT gateway, and the resolved IPs of the manifest's allowed
+// the NAT gateway, and the resolved IPs of the policy's allowed
 // hostnames. Remaining limitations: allowed hostnames are pinned to IPs
 // at apply time (DNS rotation mid-run gets blocked), install-phase
 // egress is unrestricted rather than registry-only, and open DNS to the

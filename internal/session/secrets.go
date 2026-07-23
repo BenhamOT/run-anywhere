@@ -9,9 +9,8 @@ import (
 	"runanywhere/internal/secrets"
 )
 
-// LocalAppID is the keychain scope for a local repo dir — the same ID
-// `runanywhere run <dir>` uses, so a secret typed once for an app is
-// available to sessions on the same checkout.
+// LocalAppID is the keychain scope for a local repo dir, so a secret
+// stored once for a checkout is available to every session on it.
 func LocalAppID(repoDir string) string {
 	return "local-" + filepath.Base(repoDir)
 }
@@ -35,7 +34,7 @@ func ResolveSecrets(store secrets.Store, appID string, names []string) (map[stri
 		missing = append(missing, name)
 	}
 	if len(missing) > 0 {
-		return nil, fmt.Errorf("no value for secret(s) %s: not in the keychain for %s and not exported in the environment — run the app once interactively (`runanywhere run <dir>`) to store them, or export them before starting the session", strings.Join(missing, ", "), appID)
+		return nil, fmt.Errorf("no value for secret(s) %s: not in the keychain for %s and not exported in the environment — export them before starting the session", strings.Join(missing, ", "), appID)
 	}
 	return values, nil
 }

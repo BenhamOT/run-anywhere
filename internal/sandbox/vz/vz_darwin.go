@@ -22,7 +22,7 @@ import (
 )
 
 // guestAppDir is where the repo share is mounted inside the guest. Kept in
-// sync with orchestrator.GuestAppDir via the shared constant contract.
+// sync with session.GuestAppDir via the shared constant contract.
 const guestAppDir = "/app"
 
 const (
@@ -201,7 +201,7 @@ func (i *instance) waitMounts(ctx context.Context, mounts []seedMount) error {
 
 func (i *instance) Exec(ctx context.Context, cmd sandbox.Command) (int, error) {
 	// The transition from install phase (registry access) to run phase
-	// locks egress down to the manifest allowlist.
+	// locks egress down to the approved allowlist.
 	if !cmd.AllowRegistries && !i.firewalled {
 		if err := i.applyFirewall(ctx); err != nil {
 			return -1, err

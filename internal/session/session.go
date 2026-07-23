@@ -25,7 +25,6 @@ import (
 	"strings"
 	"time"
 
-	"runanywhere/internal/orchestrator"
 	"runanywhere/internal/sandbox"
 	"runanywhere/internal/toolchain"
 )
@@ -52,6 +51,12 @@ type Spec struct {
 	// install-phase egress before the first user command, so Runtime is
 	// excluded from the approval digest, like the name and timeouts.
 	Runtime string `json:"runtime,omitempty"`
+	// Packages are dependencies installed with the runtime's package
+	// manager (pip, npm, gem) when the session starts, using
+	// install-phase (registry) egress for just those commands. Unlike
+	// the runtime, packages are agent-proposed code pulled into the
+	// guest, so they appear on the approval screen and in the digest.
+	Packages []string `json:"packages,omitempty"`
 	// AllowHosts is the egress allowlist every exec runs under.
 	AllowHosts []string `json:"allow_hosts,omitempty"`
 	// AllowRegistries permits package-registry egress for every exec in
@@ -87,7 +92,11 @@ func (s *Spec) Validate() error {
 	if !validName.MatchString(s.Name) {
 		return fmt.Errorf("session name %q must be lowercase letters, digits, and hyphens (max 41 chars)", s.Name)
 	}
-	if _, err := toolchain.Lookup(s.Runtime); err != nil {
+	rt, err := toolchain.Lookup(s.Runtime)
+	if err != nil {
+		return err
+	}
+	if err := rt.ValidatePackages(s.Packages); err != nil {
 		return err
 	}
 	for _, p := range s.ForwardPorts {
@@ -119,24 +128,26 @@ func (s *Spec) MaxAge() time.Duration {
 }
 
 // ZeroGrant reports whether this spec asks for nothing a human could
-// meaningfully approve: no egress, no registry access, no secrets, no
-// host directory, and no forwarded ports — only a scratch workspace
-// RunAnywhere creates and removes itself. Zero-grant sessions may start
-// without the digest ceremony; anything above zero-grant keeps it in
-// full. (Forwarded ports count as a grant: they let sandboxed code
-// serve on the user's localhost.)
+// meaningfully approve: no egress, no registry access, no packages, no
+// secrets, no host directory, and no forwarded ports — only a scratch
+// workspace RunAnywhere creates and removes itself. Zero-grant sessions
+// may start without the digest ceremony; anything above zero-grant
+// keeps it in full. (Forwarded ports count as a grant: they let
+// sandboxed code serve on the user's localhost. Packages count too:
+// they pull agent-chosen code into the guest over the network.)
 func (s *Spec) ZeroGrant() bool {
 	return s.RepoDir == "" &&
 		len(s.AllowHosts) == 0 &&
 		!s.AllowRegistries &&
+		len(s.Packages) == 0 &&
 		len(s.SecretNames) == 0 &&
 		len(s.ForwardPorts) == 0
 }
 
-// AppID is the keychain scope for the session's secrets: the same ID
-// `runanywhere run` uses when the session sits on a repo checkout, so a
-// secret typed once for an app is available to sessions on the same
-// checkout; repo-less sessions get their own per-name scope.
+// AppID is the keychain scope for the session's secrets: per-checkout
+// when the session sits on a repo dir, so a secret stored once is
+// available to every session on the same checkout; repo-less sessions
+// get their own per-name scope.
 func (s *Spec) AppID() string {
 	if s.RepoDir != "" {
 		return LocalAppID(s.RepoDir)
@@ -155,10 +166,11 @@ func (s *Spec) Digest() string {
 		RepoDir         string            `json:"repo_dir"`
 		AllowHosts      []string          `json:"allow_hosts"`
 		AllowRegistries bool              `json:"allow_registries"`
+		Packages        []string          `json:"packages"`
 		ForwardPorts    []int             `json:"forward_ports"`
 		SecretNames     []string          `json:"secret_names"`
 		SetEnv          map[string]string `json:"set_env"`
-	}{s.RepoDir, s.AllowHosts, s.AllowRegistries, s.ForwardPorts, s.SecretNames, s.SetEnv}
+	}{s.RepoDir, s.AllowHosts, s.AllowRegistries, s.Packages, s.ForwardPorts, s.SecretNames, s.SetEnv}
 	b, err := json.Marshal(payload)
 	if err != nil {
 		panic(fmt.Sprintf("session digest: %v", err)) // plain data; cannot fail
@@ -181,8 +193,13 @@ func (s *Spec) Render() string {
 		w("  Workspace a scratch folder RunAnywhere creates for this session —")
 		w("            no host directory is shared; it is removed with the session")
 	}
-	if rt, err := toolchain.Lookup(s.Runtime); err == nil && rt.Name != "none" {
+	rt, _ := toolchain.Lookup(s.Runtime) // validated with the spec
+	if rt.Name != "" && rt.Name != "none" {
 		w("  Runtime   %s — provisioned by RunAnywhere before any command runs", rt.Name)
+	}
+	if len(s.Packages) > 0 {
+		w("  Packages  %s", strings.Join(s.Packages, ", "))
+		w("            installed with %s from package registries when the session starts", rt.PackageManager)
 	}
 
 	switch {
@@ -264,5 +281,7 @@ func (s *Spec) sandboxSpec(secretValues map[string]string, appDir string) sandbo
 	}
 }
 
-// GuestAppDir is where the repo appears inside the session VM.
-const GuestAppDir = orchestrator.GuestAppDir
+// GuestAppDir is where the workspace (repo checkout or scratch dir)
+// appears inside the session VM. The vz backend mounts to the same path
+// (its guestAppDir constant); keep them in sync.
+const GuestAppDir = "/app"

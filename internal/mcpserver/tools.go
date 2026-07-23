@@ -13,6 +13,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"runanywhere/internal/fetch"
 	"runanywhere/internal/secrets"
 	"runanywhere/internal/session"
 	"runanywhere/internal/toolchain"
@@ -24,6 +25,7 @@ type specArgs struct {
 	Name            string            `json:"name"`
 	RepoDir         string            `json:"repo_dir"`
 	Runtime         string            `json:"runtime"`
+	Packages        []string          `json:"packages"`
 	AllowHosts      []string          `json:"allow_hosts"`
 	AllowRegistries bool              `json:"allow_registries"`
 	ForwardPorts    []int             `json:"forward_ports"`
@@ -33,24 +35,22 @@ type specArgs struct {
 	MaxAgeSeconds   int               `json:"max_age_seconds"`
 }
 
-func (a *specArgs) spec() (session.Spec, error) {
+func (a *specArgs) spec(ctx context.Context) (session.Spec, error) {
 	if a.Name == "" {
 		a.Name = "work"
 	}
 	abs := ""
 	if a.RepoDir != "" {
 		var err error
-		if abs, err = filepath.Abs(a.RepoDir); err != nil {
+		if abs, err = resolveRepo(ctx, a.RepoDir); err != nil {
 			return session.Spec{}, err
-		}
-		if fi, err := os.Stat(abs); err != nil || !fi.IsDir() {
-			return session.Spec{}, fmt.Errorf("repo_dir %q is not a local directory — sessions run on a local checkout (omit repo_dir for a scratch workspace)", a.RepoDir)
 		}
 	}
 	spec := session.Spec{
 		Name:            a.Name,
 		RepoDir:         abs,
 		Runtime:         a.Runtime,
+		Packages:        a.Packages,
 		AllowHosts:      a.AllowHosts,
 		AllowRegistries: a.AllowRegistries,
 		ForwardPorts:    a.ForwardPorts,
@@ -62,6 +62,34 @@ func (a *specArgs) spec() (session.Spec, error) {
 	return spec, spec.Validate()
 }
 
+// resolveRepo turns the repo_dir argument into a local dir: a directory
+// path is used in place; an explicit github.com reference is fetched
+// (tarball, no git) into the local source cache. The resolved dir is
+// what the spec records and what approval binds to.
+func resolveRepo(ctx context.Context, target string) (string, error) {
+	if fi, err := os.Stat(target); err == nil && fi.IsDir() {
+		return filepath.Abs(target)
+	}
+	// Only an explicit github.com reference is treated as a URL — a
+	// mistyped local path must not turn into a network fetch.
+	if !strings.Contains(target, "github.com") {
+		return "", fmt.Errorf("repo_dir %q is not a local directory — pass a checkout or a github.com URL (omit repo_dir for a scratch workspace)", target)
+	}
+	src, err := fetch.ParseSource(target)
+	if err != nil {
+		return "", err
+	}
+	cache, err := os.UserCacheDir()
+	if err != nil {
+		return "", err
+	}
+	dir := filepath.Join(cache, "runanywhere", "src", src.Owner+"-"+src.Repo)
+	if err := fetch.Download(ctx, src, dir); err != nil {
+		return "", err
+	}
+	return dir, nil
+}
+
 var specProperties = map[string]any{
 	"name": map[string]any{
 		"type":        "string",
@@ -69,11 +97,16 @@ var specProperties = map[string]any{
 	},
 	"repo_dir": map[string]any{
 		"type":        "string",
-		"description": "Absolute path of a local checkout to mount read-write at /app. Omit for a private scratch workspace that lives and dies with the session.",
+		"description": "Absolute path of a local checkout to mount read-write at /app, or a github.com URL to fetch into a local cache first. Omit for a private scratch workspace that lives and dies with the session.",
 	},
 	"runtime": map[string]any{
 		"type":        "string",
-		"description": "Toolchain provisioned in the guest before any command runs: python3, node, or python+uv. Grants no capability; omit for none.",
+		"description": "Toolchain provisioned in the guest before any command runs: python3, python+uv, node, go, rust, ruby, or bash. Grants no capability; omit for none.",
+	},
+	"packages": map[string]any{
+		"type":        "array",
+		"items":       map[string]any{"type": "string"},
+		"description": "Packages to install with the runtime's package manager (pip, npm, gem) when the session starts, e.g. [\"requests\", \"numpy==2.1\"]. This is how you propose dependencies: the list appears on the approval summary and in the digest.",
 	},
 	"allow_hosts": map[string]any{
 		"type":        "array",
@@ -139,14 +172,14 @@ func sessionTools() []tool {
 				"Returns a human-readable summary and an approval digest. You MUST show the summary to the human verbatim " +
 				"and get their explicit approval before calling sandbox_start with the digest. Never invent or reuse a digest " +
 				"the human has not seen the summary for. Exception: a zero-grant policy (no repo_dir, no network, no " +
-				"registries, no secrets, no forwarded ports) needs no approval — the result says so.",
+				"registries, no packages, no secrets, no forwarded ports) needs no approval — the result says so.",
 			schema: schema(nil, specProperties),
 			call: func(ctx context.Context, args json.RawMessage) (string, error) {
 				var a specArgs
 				if err := json.Unmarshal(args, &a); err != nil {
 					return "", err
 				}
-				spec, err := a.spec()
+				spec, err := a.spec(ctx)
 				if err != nil {
 					return "", err
 				}
@@ -161,7 +194,7 @@ func sessionTools() []tool {
 		{
 			name: "sandbox_start",
 			description: "Boot a sandbox session (a local VM with the declared policy). Any policy that grants something — " +
-				"a repo dir, network, registries, secrets, forwarded ports — requires the digest from preflight after the " +
+				"a repo dir, network, registries, packages, secrets, forwarded ports — requires the digest from preflight after the " +
 				"human approved the summary, and refuses to start if the policy changed. A zero-grant policy starts without " +
 				"a digest. Booting takes ~1–2 minutes (longer on first use while the guest image downloads).",
 			schema: schema(nil, merge(specProperties, map[string]any{
@@ -175,7 +208,7 @@ func sessionTools() []tool {
 				if err := json.Unmarshal(args, &a); err != nil {
 					return "", err
 				}
-				spec, err := a.spec()
+				spec, err := a.spec(ctx)
 				if err != nil {
 					return "", err
 				}
@@ -240,6 +273,52 @@ func sessionTools() []tool {
 				code, err := session.Exec(execCtx, r, a.Name, a.Command, &out, &out)
 				if execCtx.Err() == context.DeadlineExceeded {
 					return "", fmt.Errorf("command timed out after %ds and was killed; partial output:\n%s", a.TimeoutSeconds, out.String())
+				}
+				if err != nil {
+					return "", err
+				}
+				return fmt.Sprintf("%s\n(exit code %d)", out.String(), code), nil
+			},
+		},
+		{
+			name: "install_packages",
+			description: "Install packages into a running session with its runtime's package manager (pip, npm, gem). " +
+				"Only works in sessions the human approved with allow_registries — that grant already covers installs. " +
+				"For any other session, propose the packages up front instead: preflight with the packages field, " +
+				"have the human approve, and start a new session.",
+			schema: schema([]string{"name", "packages"}, merge(nameProp(), map[string]any{
+				"packages": map[string]any{
+					"type":        "array",
+					"items":       map[string]any{"type": "string"},
+					"description": "Package names, optionally pinned (e.g. requests==2.32.3, lodash@4).",
+				},
+				"timeout_seconds": map[string]any{
+					"type":        "integer",
+					"description": "Kill the install after this long. Default 600.",
+				},
+			})),
+			call: func(ctx context.Context, args json.RawMessage) (string, error) {
+				var a struct {
+					Name           string   `json:"name"`
+					Packages       []string `json:"packages"`
+					TimeoutSeconds int      `json:"timeout_seconds"`
+				}
+				if err := json.Unmarshal(args, &a); err != nil {
+					return "", err
+				}
+				if a.TimeoutSeconds <= 0 {
+					a.TimeoutSeconds = 600
+				}
+				r, err := root()
+				if err != nil {
+					return "", err
+				}
+				installCtx, cancel := context.WithTimeout(ctx, time.Duration(a.TimeoutSeconds)*time.Second)
+				defer cancel()
+				var out tailBuffer
+				code, err := session.Install(installCtx, r, a.Name, a.Packages, &out, &out)
+				if installCtx.Err() == context.DeadlineExceeded {
+					return "", fmt.Errorf("install timed out after %ds and was killed; partial output:\n%s", a.TimeoutSeconds, out.String())
 				}
 				if err != nil {
 					return "", err
@@ -419,7 +498,7 @@ func sessionTools() []tool {
 				"use preflight/sandbox_start instead.",
 			schema: schema([]string{"code"}, map[string]any{
 				"code":    map[string]any{"type": "string", "description": "The code to run."},
-				"runtime": map[string]any{"type": "string", "description": "python3 (default), node, or python+uv."},
+				"runtime": map[string]any{"type": "string", "description": "python3 (default), python+uv, node, go, rust, ruby, or bash."},
 				"timeout_seconds": map[string]any{
 					"type":        "integer",
 					"description": "Kill the snippet after this long. Default 300.",

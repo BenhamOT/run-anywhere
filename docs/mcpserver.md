@@ -13,6 +13,7 @@ parts (daemon, lifecycle, policy) live there, protocol-agnostic.
 | `preflight` | `Spec.Render()` + `Spec.Digest()` — no side effects |
 | `sandbox_start` | digest check (waived for zero-grant), `session.ResolveSecrets`, `session.Start` |
 | `sandbox_exec` | `session.Exec` with a timeout and a 64 KB output tail |
+| `install_packages` | `session.Install` — the runtime's package manager, refused by the daemon unless the session was approved with registries |
 | `sandbox_write_file` | `session.WriteFile` — workspace-relative, base64 for binary |
 | `sandbox_read_file` | `session.ReadFile` — binary comes back base64-marked |
 | `sandbox_list_files` | `session.ListFiles` — one directory, non-recursive |
@@ -29,7 +30,16 @@ any digest that doesn't match the policy it was given — or, absent a
 digest, any policy that isn't zero-grant. A model cannot skip the human:
 inventing a digest fails closed, and the only approval-free start is a
 spec granting nothing (no repo dir, no network, no registries, no
-secrets, no forwarded ports — `Spec.ZeroGrant()`).
+packages, no secrets, no forwarded ports — `Spec.ZeroGrant()`).
+
+Dependencies follow the same contract: the `packages` field of
+`preflight`/`sandbox_start` is how a model proposes packages — they
+appear in the summary and the digest, and are installed at boot by
+`internal/toolchain`'s package-manager mapping. `install_packages`
+covers mid-session installs and only works when the approved policy
+already allows registries. `repo_dir` accepts a github.com URL as well
+as a local path; URLs are fetched (tarball, no git — `internal/fetch`)
+into the local source cache and the spec records the resolved dir.
 
 ## execute_code
 
@@ -56,3 +66,14 @@ daemon is the real serializer).
 Secret values never travel over MCP: `sandbox_start` takes secret
 *names* and resolves values from the OS keychain / server environment on
 the operator's machine.
+
+## Logging
+
+`New(version, logw)` takes a log writer; the server logs every request
+(method, id), every tool call (name, arguments truncated to 2 KB,
+duration, outcome, result size), and stream open/close. `runanywhere
+mcp` points it at stderr by default — MCP clients capture stderr as
+server logs — or at a file with `--log-file PATH` for a durable audit
+trail of what an agent did to the sandbox surface. Stdout is the
+protocol channel and never carries log output. Tool arguments are safe
+to log because secret values never travel in them (only names do).

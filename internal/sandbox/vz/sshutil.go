@@ -58,7 +58,7 @@ func dialSSH(ctx context.Context, addr string, signer ssh.Signer) (*ssh.Client, 
 	}
 }
 
-// buildScript wraps a manifest command for execution in the guest: run
+// buildScript wraps a command for execution in the guest: run
 // from the app dir with the sandbox env exported. ~/.local/bin is on PATH
 // because toolchain bootstrappers (uv) install there.
 func buildScript(spec sandbox.Spec, cmd sandbox.Command, guestAppDir string) string {

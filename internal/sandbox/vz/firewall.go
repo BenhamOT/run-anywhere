@@ -9,7 +9,7 @@ import (
 // runtime egress policy inside the guest: deny all outbound traffic
 // except loopback, established connections (which keeps our SSH control
 // channel and port forwards alive), DNS to the NAT gateway, and the
-// resolved addresses of the manifest's allowed hostnames.
+// resolved addresses of the policy's allowed hostnames.
 //
 // Hostnames are resolved in-guest at apply time and pinned as IPs. This is
 // deliberate and legible, with a known limitation: a host whose DNS

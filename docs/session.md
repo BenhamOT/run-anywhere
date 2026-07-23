@@ -14,25 +14,27 @@ process owning one `sandbox.Instance`:
   absent the daemon creates a private scratch **workspace** under the
   session dir and mounts that instead — it lives and dies with the
   session), optional runtime (a toolchain from `internal/toolchain`
-  provisioned before any command), egress allowlist, whether package
+  provisioned before any command), optional **packages** (installed by
+  the runtime's package manager at boot with install-phase egress — the
+  way an agent proposes dependencies), egress allowlist, whether package
   registries are reachable (`AllowRegistries`, session-wide — the
   install/run phase split doesn't exist in an interactive session, so
   registry access is a declared, approved property instead), forwarded
   guest ports, secret *names*, extra `$`-expanded env, idle timeout,
   and an optional hard lifetime cap (`MaxAgeSeconds`).
 - `Spec.Digest()` — sha256 over the approval-relevant fields (everything
-  except name, timeouts, and runtime — those grant no capability),
-  mirroring `plan.Digest`: `sandbox preflight` reports it, the human
+  except name, timeouts, and runtime — those grant no capability;
+  packages ARE covered): `sandbox preflight` reports it, the human
   approves the rendered summary, `sandbox start --approved=<digest>`
   refuses on mismatch.
 - `Spec.ZeroGrant()` — true when the spec asks for nothing a human
   could meaningfully approve: no repo dir, no egress, no registries, no
-  secrets, no forwarded ports. Zero-grant sessions start **without the
-  digest ceremony** (CLI and MCP alike); anything above zero-grant
-  keeps it in full. This is what makes the code-interpreter shape
-  (`execute_code` over MCP) a single tool call.
-- `Spec.Render()` — the human approval summary; the session counterpart
-  of `preflight.Render` and the single source of what a human sees.
+  packages, no secrets, no forwarded ports. Zero-grant sessions start
+  **without the digest ceremony** (CLI and MCP alike); anything above
+  zero-grant keeps it in full. This is what makes the code-interpreter
+  shape (`execute_code` over MCP) a single tool call.
+- `Spec.Render()` — the human approval summary; the single source of
+  what a human sees before granting a session its policy.
 
 ## Anatomy
 
@@ -50,12 +52,17 @@ process — hidden `sandbox-daemon` command — with stdout/stderr pointed
 at `session.log`, then polls state + socket until ready, streaming boot
 progress. `RunDaemon` (daemon.go) creates the workspace if needed,
 boots the VM, provisions the spec's runtime (fixed, RunAnywhere-authored
-setup commands run with install-phase egress — the session's own policy,
-including a zero-grant deny-all, applies to everything after), forwards
-ports, then serves a JSON-lines protocol on the unix socket: one request
-per connection (`ping`, `exec`, `stop`, `write_file`, `read_file`,
-`list_files`), exec output streamed back as base64 frames ending in a
-`done` frame with the exit code. Clients (client.go) are used by both
+setup commands run with install-phase egress), installs the spec's
+approved packages the same way (a command built by `internal/toolchain`
+from the digest-covered list — the session's own policy, including a
+zero-grant deny-all, applies to everything after), forwards ports, then
+serves a JSON-lines protocol on the unix socket: one request per
+connection (`ping`, `exec`, `install`, `stop`, `write_file`,
+`read_file`, `list_files`), exec output streamed back as base64 frames
+ending in a `done` frame with the exit code. The `install` op runs the
+runtime's package manager for a mid-session install and is refused
+unless the session was approved with `AllowRegistries` — that grant
+already covers installs; anything else would widen the policy. Clients (client.go) are used by both
 `cmd/runanywhere` and `internal/mcpserver`.
 
 The file ops are host-side IO on the workspace mount — the same bytes
@@ -86,7 +93,11 @@ by `hostPath`/`resolveUnder`, which resolve component by component.
   `AllowRegistries` and the instance's allowlist, decided at approval
   time. There is no per-exec network escape hatch, by design. Runtime
   provisioning happens once at boot, before the socket serves — it is
-  not an exec and takes no agent input.
+  not an exec and takes no agent input. Package installs take agent
+  input but only through the validated package-name alphabet
+  (`toolchain.InstallCommand`), and they run either at boot from the
+  digest-covered list or via the `install` op in a session whose
+  approved policy already allows registries.
 - A zero-grant session can never be escalated after start; an agent
   that wants network or secrets must preflight a new spec and get it
   approved.

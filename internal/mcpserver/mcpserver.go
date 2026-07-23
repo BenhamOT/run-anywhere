@@ -19,7 +19,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"sync"
+	"time"
 )
 
 const protocolVersion = "2025-06-18"
@@ -28,15 +30,25 @@ const protocolVersion = "2025-06-18"
 type Server struct {
 	version string // runanywhere version, reported in serverInfo
 	tools   []tool
+	log     *log.Logger
 
 	mu  sync.Mutex // serializes writes to out
 	out *json.Encoder
 }
 
 // New builds a server wired to the real session implementation. version
-// is the binary's version string.
-func New(version string) *Server {
-	s := &Server{version: version}
+// is the binary's version string. logw receives the request/tool-call
+// log (every method, every tool call with its arguments, duration, and
+// outcome); nil disables logging. Never point it at the MCP output
+// stream — stdout is the protocol channel.
+func New(version string, logw io.Writer) *Server {
+	if logw == nil {
+		logw = io.Discard
+	}
+	s := &Server{
+		version: version,
+		log:     log.New(logw, "mcp ", log.LstdFlags|log.Lmsgprefix),
+	}
 	s.tools = sessionTools()
 	return s
 }
@@ -47,13 +59,16 @@ func New(version string) *Server {
 // against one session anyway.
 func (s *Server) Serve(ctx context.Context, in io.Reader, out io.Writer) error {
 	s.out = json.NewEncoder(out)
+	s.log.Printf("serving (runanywhere %s, protocol %s)", s.version, protocolVersion)
 	dec := json.NewDecoder(in)
 	for {
 		var msg rpcMessage
 		if err := dec.Decode(&msg); err != nil {
 			if errors.Is(err, io.EOF) || ctx.Err() != nil {
+				s.log.Printf("client closed the stream; exiting")
 				return nil
 			}
+			s.log.Printf("error reading message: %v", err)
 			return fmt.Errorf("mcp: reading message: %w", err)
 		}
 		if ctx.Err() != nil {
@@ -92,7 +107,12 @@ func (s *Server) write(v any) {
 func (s *Server) dispatch(ctx context.Context, msg *rpcMessage) {
 	// Notifications (no id) expect no reply.
 	if msg.ID == nil {
+		s.log.Printf("notification %s", msg.Method)
 		return
+	}
+	if msg.Method != "tools/call" {
+		// tools/call logs itself below, with the tool name and outcome.
+		s.log.Printf("request id=%s %s", msg.ID, msg.Method)
 	}
 	switch msg.Method {
 	case "initialize":
@@ -138,17 +158,22 @@ func (s *Server) dispatch(ctx context.Context, msg *rpcMessage) {
 		}
 		for _, t := range s.tools {
 			if t.name == p.Name {
+				s.log.Printf("tool call id=%s %s args=%s", msg.ID, t.name, truncateForLog(p.Arguments, 2048))
+				start := time.Now()
 				text, err := t.call(ctx, p.Arguments)
 				if err != nil {
 					// Tool-level failures are results the model can
 					// read and act on, not protocol errors.
+					s.log.Printf("tool call id=%s %s failed after %s: %s", msg.ID, t.name, time.Since(start).Round(time.Millisecond), truncateForLog([]byte(err.Error()), 512))
 					s.reply(msg.ID, toolResult(err.Error(), true))
 					return
 				}
+				s.log.Printf("tool call id=%s %s ok in %s (%d bytes)", msg.ID, t.name, time.Since(start).Round(time.Millisecond), len(text))
 				s.reply(msg.ID, toolResult(text, false))
 				return
 			}
 		}
+		s.log.Printf("tool call id=%s unknown tool %q", msg.ID, p.Name)
 		s.replyError(msg.ID, -32602, fmt.Sprintf("unknown tool %q", p.Name))
 	default:
 		s.replyError(msg.ID, -32601, fmt.Sprintf("method %q not supported", msg.Method))
@@ -160,6 +185,17 @@ func toolResult(text string, isErr bool) map[string]any {
 		"content": []map[string]any{{"type": "text", "text": text}},
 		"isError": isErr,
 	}
+}
+
+// truncateForLog keeps log lines bounded: one line, at most n bytes.
+// Tool arguments never carry secret values (sessions inject secrets by
+// name), so logging them is an audit trail, not a leak.
+func truncateForLog(b []byte, n int) string {
+	s := string(b)
+	if len(s) > n {
+		s = s[:n] + fmt.Sprintf("…(%d bytes total)", len(b))
+	}
+	return s
 }
 
 // tool is one MCP tool: a JSON-schema'd input and a text-returning body.

@@ -1,9 +1,9 @@
 # internal/secrets — per-app secret storage
 
-Stores app secrets (API keys the manifest declares) in the OS keychain,
-scoped per app. Values are only ever injected into the sandbox as env
-vars at launch — never written into the repo dir, never shared across
-apps.
+Stores app secrets (API keys a session declares by name) in the OS
+keychain, scoped per app. Values are only ever injected into the sandbox
+as env vars at launch — never written into the repo dir, never shared
+across apps.
 
 ## Surface
 
@@ -23,13 +23,15 @@ apps.
   (null store). The Linux backend work (build-order step 4) includes a
   real secret store for Linux.
 
-## Flow at run time
+## Flow at session start
 
-`cmd/runanywhere.collectSecrets` resolves each secret in the plan:
-keychain first, then a hidden-input terminal prompt for anything
-missing; newly entered values are saved back so each key is typed once
-per app. The resulting map goes into `orchestrator.Options.SecretValues`
-and from there into `sandbox.Spec.Env` — memory and sandbox env only.
+`session.ResolveSecrets` resolves each secret the spec names: the
+per-app keychain entry first, then the calling process's environment
+(sessions are agent-driven and never prompt — a missing required value
+is an actionable error instead of a hang). The resulting map rides the
+daemon's process environment (`RUNANYWHERE_SECRET_<NAME>`, consumed and
+unset immediately) into `sandbox.Spec.Env` — memory and sandbox env
+only.
 
 ## Invariant
 

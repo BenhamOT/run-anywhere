@@ -1,5 +1,5 @@
-// Package sandboxtest provides an in-memory Backend for testing the
-// orchestrator without any real isolation layer.
+// Package sandboxtest provides an in-memory Backend for testing sandbox
+// consumers (the session daemon) without any real isolation layer.
 package sandboxtest
 
 import (
@@ -10,7 +10,7 @@ import (
 )
 
 // Backend records every call so tests can assert on the exact sequence of
-// sandbox operations the orchestrator performs.
+// sandbox operations its consumer performs.
 type Backend struct {
 	// ExecResults maps a command's Shell string to the exit code the
 	// fake should return. Unlisted commands exit 0.

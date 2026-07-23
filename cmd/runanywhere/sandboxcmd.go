@@ -10,44 +10,55 @@ import (
 	"strconv"
 	"strings"
 
+	"runanywhere/internal/fetch"
 	"runanywhere/internal/sandbox"
 	"runanywhere/internal/secrets"
 	"runanywhere/internal/session"
 )
 
 const sandboxUsage = `runanywhere sandbox — a persistent sandbox session: boot the VM once,
-run commands in it repeatedly. Built for agents iterating on an untrusted
-repo (build, test, read the failure, retry) where a VM boot per command
+run commands in it repeatedly. Built for agents iterating on untrusted
+code (build, test, read the failure, retry) where a VM boot per command
 would be untenable.
 
 Usage:
-  runanywhere sandbox preflight [<dir>] [policy flags] [--json]
+  runanywhere sandbox preflight [<dir | github-url>] [policy flags] [--json]
                                     show the session policy summary + approval digest
-  runanywhere sandbox start [<dir>] [policy flags] [--name N] [--approved=DIGEST] [--json]
+  runanywhere sandbox start [<dir | github-url>] [policy flags] [--name N] [--approved=DIGEST] [--json]
                                     approve and boot a session
   runanywhere sandbox exec <name> -- <command...>
                                     run a command in the session (exit code passes through)
+  runanywhere sandbox install <name> <package...>
+                                    install packages with the session runtime's package
+                                    manager (needs a session approved with --registries)
   runanywhere sandbox logs <name> [-n lines]
   runanywhere sandbox list [--json]
   runanywhere sandbox stop <name>
 
-<dir> is optional: without it the session gets a private scratch
-workspace at /app instead of a host checkout. A session that asks for
-nothing — no dir, no network, no registries, no secrets, no forwarded
-ports — is "zero-grant" and starts without the approval step, because
-there is nothing a human could meaningfully approve.
+The positional argument is optional: a local dir is mounted read-write at
+/app; a GitHub URL is fetched (tarball, no git needed) to a local cache
+dir first — preflight reports the resolved dir, and approval binds to it.
+Without either, the session gets a private scratch workspace at /app. A
+session that asks for nothing — no dir, no network, no registries, no
+packages, no secrets, no forwarded ports — is "zero-grant" and starts
+without the approval step, because there is nothing a human could
+meaningfully approve.
 
 Policy flags (fixed at start, shown at approval, never widened by an exec):
   --allow host1,host2   egress allowlist for every command (default: deny all)
   --registries          allow package-registry egress for the whole session,
                         so installs work; say so when asking for approval
+  --pkg NAME            install NAME with the runtime's package manager when
+                        the session starts (repeatable; part of the digest —
+                        this is how an agent proposes dependencies)
   --forward P           forward guest port P to localhost (repeatable)
   --secret NAME         inject secret NAME from the keychain/environment as an
                         env var; value never touches disk or argv (repeatable)
   --setenv K=V          extra env for every command, $-expanded in the guest
                         (repeatable; never put secret values here)
   --runtime NAME        toolchain provisioned before any command runs
-                        (python3, node, python+uv; grants no capability)
+                        (python3, python+uv, node, go, rust, ruby, bash;
+                        grants no capability)
   --idle DURATION       stop the session after this long without a command
                         (default 30m; 0 disables)
   --max-age DURATION    hard lifetime cap, active or not (default: none)
@@ -61,11 +72,13 @@ func cmdSandbox(ctx context.Context, args []string) error {
 	}
 	switch args[0] {
 	case "preflight":
-		return cmdSandboxPreflight(args[1:])
+		return cmdSandboxPreflight(ctx, args[1:])
 	case "start":
 		return cmdSandboxStart(ctx, args[1:])
 	case "exec":
 		return cmdSandboxExec(ctx, args[1:])
+	case "install":
+		return cmdSandboxInstall(ctx, args[1:])
 	case "logs":
 		return cmdSandboxLogs(args[1:])
 	case "list":
@@ -112,7 +125,9 @@ func specFlags(fs *flag.FlagSet) func(dir string) (session.Spec, error) {
 	name := fs.String("name", "work", "session name")
 	allow := fs.String("allow", "", "comma-separated egress allowlist")
 	registries := fs.Bool("registries", false, "allow package-registry egress for the whole session")
-	runtime := fs.String("runtime", "", "toolchain to provision before any command runs (python3, node, python+uv)")
+	runtime := fs.String("runtime", "", "toolchain to provision before any command runs (python3, python+uv, node, go, rust, ruby, bash)")
+	var pkgs stringList
+	fs.Var(&pkgs, "pkg", "package to install with the runtime's package manager at session start (repeatable; part of the approval digest)")
 	idle := fs.Duration("idle", session.DefaultIdle, "idle shutdown timeout (0 disables)")
 	maxAge := fs.Duration("max-age", 0, "hard lifetime cap regardless of activity (0 = none)")
 	var forwards intList
@@ -137,6 +152,7 @@ func specFlags(fs *flag.FlagSet) func(dir string) (session.Spec, error) {
 			Name:            *name,
 			RepoDir:         abs,
 			Runtime:         *runtime,
+			Packages:        pkgs,
 			AllowRegistries: *registries,
 			ForwardPorts:    forwards,
 			SecretNames:     secretNames,
@@ -193,6 +209,9 @@ func makeSessionPreflight(spec session.Spec) sessionPreflight {
 	if spec.Runtime != "" {
 		flags = append(flags, "--runtime "+spec.Runtime)
 	}
+	for _, p := range spec.Packages {
+		flags = append(flags, "--pkg "+p)
+	}
 	for _, p := range spec.ForwardPorts {
 		flags = append(flags, fmt.Sprintf("--forward %d", p))
 	}
@@ -216,13 +235,51 @@ func makeSessionPreflight(spec session.Spec) sessionPreflight {
 	}
 }
 
-func cmdSandboxPreflight(args []string) error {
+// resolveTarget turns the positional session target into a local dir: a
+// directory path is used in place; anything else is treated as a GitHub
+// URL and fetched (tarball, no git) into the local source cache. The
+// resolved dir — not the URL — is what the spec records and what
+// approval binds to.
+func resolveTarget(ctx context.Context, target string) (string, error) {
+	if target == "" {
+		return "", nil
+	}
+	if fi, err := os.Stat(target); err == nil && fi.IsDir() {
+		return filepath.Abs(target)
+	}
+	// Only an explicit github.com reference is treated as a URL — a
+	// mistyped local path must not turn into a network fetch.
+	if !strings.Contains(target, "github.com") {
+		return "", fmt.Errorf("%q is not a local directory — pass a checkout, a github.com URL, or omit it for a scratch workspace", target)
+	}
+	src, err := fetch.ParseSource(target)
+	if err != nil {
+		return "", err
+	}
+	cache, err := os.UserCacheDir()
+	if err != nil {
+		return "", err
+	}
+	dir := filepath.Join(cache, "runanywhere", "src", src.Owner+"-"+src.Repo)
+	// Progress goes to stderr: `preflight --json` shares this path and
+	// its stdout must stay parseable.
+	fmt.Fprintf(os.Stderr, "Fetching %s…\n", src)
+	if err := fetch.Download(ctx, src, dir); err != nil {
+		return "", err
+	}
+	return dir, nil
+}
+
+func cmdSandboxPreflight(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("sandbox preflight", flag.ExitOnError)
 	build := specFlags(fs)
 	jsonOut := fs.Bool("json", false, "emit machine-readable JSON")
 	dir, err := parseWithDir(fs, args, false)
 	if err != nil {
-		return fmt.Errorf("usage: runanywhere sandbox preflight [flags] [<dir>]: %w", err)
+		return fmt.Errorf("usage: runanywhere sandbox preflight [flags] [<dir | github-url>]: %w", err)
+	}
+	if dir, err = resolveTarget(ctx, dir); err != nil {
+		return err
 	}
 	spec, err := build(dir)
 	if err != nil {
@@ -255,7 +312,10 @@ func cmdSandboxStart(ctx context.Context, args []string) error {
 	jsonOut := fs.Bool("json", false, "emit the session state as JSON once ready")
 	dir, err := parseWithDir(fs, args, false)
 	if err != nil {
-		return fmt.Errorf("usage: runanywhere sandbox start [flags] [<dir>]: %w", err)
+		return fmt.Errorf("usage: runanywhere sandbox start [flags] [<dir | github-url>]: %w", err)
+	}
+	if dir, err = resolveTarget(ctx, dir); err != nil {
+		return err
 	}
 	spec, err := build(dir)
 	if err != nil {
@@ -330,6 +390,31 @@ func cmdSandboxExec(ctx context.Context, args []string) error {
 		return err
 	}
 	code, err := session.Exec(ctx, root, name, shell, os.Stdout, os.Stderr)
+	if err != nil {
+		return err
+	}
+	if code != 0 {
+		return exitCodeError{code}
+	}
+	return nil
+}
+
+// cmdSandboxInstall installs packages into a running session via its
+// runtime's package manager. The daemon enforces the policy: only a
+// session approved with --registries may install mid-session.
+func cmdSandboxInstall(ctx context.Context, args []string) error {
+	if len(args) >= 2 && args[1] == "--" {
+		args = append(args[:1], args[2:]...)
+	}
+	if len(args) < 2 {
+		return fmt.Errorf("usage: runanywhere sandbox install <name> <package...>")
+	}
+	name, pkgs := args[0], args[1:]
+	root, err := session.DefaultRoot()
+	if err != nil {
+		return err
+	}
+	code, err := session.Install(ctx, root, name, pkgs, os.Stdout, os.Stderr)
 	if err != nil {
 		return err
 	}

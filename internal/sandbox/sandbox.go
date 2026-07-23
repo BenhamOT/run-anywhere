@@ -1,6 +1,6 @@
 // Package sandbox defines the isolation-backend interface. Every platform
 // (macOS VM, Linux rootless, Windows WSL2, future Wasm) implements Backend;
-// the orchestrator never talks to a hypervisor directly. Keeping this seam
+// the session layer never talks to a hypervisor directly. Keeping this seam
 // narrow is what lets backends slot in without a rewrite.
 package sandbox
 
@@ -36,7 +36,7 @@ type Instance interface {
 }
 
 // Spec describes the environment an app needs. It is derived entirely from
-// the manifest plus user-approved values — backends must not widen it.
+// the human-approved session spec — backends must not widen it.
 type Spec struct {
 	// AppName is a human-readable label, used for VM/instance naming.
 	AppName string
@@ -68,7 +68,7 @@ type NetworkPolicy struct {
 	// AllowRegistries permits well-known package registries; set only
 	// during install steps.
 	AllowRegistries bool `json:"allow_registries"`
-	// AllowHosts is the manifest's runtime allowlist of hostnames.
+	// AllowHosts is the approved runtime allowlist of hostnames.
 	AllowHosts []string `json:"allow_hosts,omitempty"`
 }
 
@@ -80,8 +80,9 @@ type Command struct {
 	// ExtraEnv overlays Spec.Env for this command only.
 	ExtraEnv map[string]string
 	// AllowRegistries widens egress to well-known package registries for
-	// this command only; the orchestrator sets it on install steps and
-	// never on run steps.
+	// this command only; the session daemon sets it on toolchain and
+	// package-install steps, and on user commands only when the approved
+	// spec allows registries.
 	AllowRegistries bool
 	Stdout          io.Writer
 	Stderr          io.Writer

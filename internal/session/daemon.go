@@ -26,8 +26,10 @@ import (
 // strictly to the workspace mount (the dir at /app) and answer with a
 // single Done frame carrying Data or Files.
 type request struct {
-	Op    string `json:"op"` // "ping", "exec", "stop", "write_file", "read_file", "list_files"
+	Op    string `json:"op"` // "ping", "exec", "install", "stop", "write_file", "read_file", "list_files"
 	Shell string `json:"shell,omitempty"`
+	// Packages is the package list for the install op.
+	Packages []string `json:"packages,omitempty"`
 	// Path is workspace-relative, for the file ops.
 	Path string `json:"path,omitempty"`
 	// Data is the content for write_file (base64 over the wire).
@@ -146,6 +148,29 @@ func RunDaemon(ctx context.Context, root, name string, backend sandbox.Backend) 
 		}
 		if code != 0 {
 			return fail(fmt.Errorf("provisioning runtime %s: %q exited with status %d", rt.Name, step, code))
+		}
+	}
+
+	// Install approved packages the same way: a fixed command built by
+	// the toolchain layer from the digest-covered package list, run with
+	// install-phase egress before the session's own policy takes over.
+	if len(spec.Packages) > 0 {
+		installCmd, err := rt.InstallCommand(spec.Packages)
+		if err != nil {
+			return fail(err)
+		}
+		fmt.Printf("[session %s] installing packages: $ %s\n", name, installCmd)
+		code, err := inst.Exec(ctx, sandbox.Command{
+			Shell:           installCmd,
+			AllowRegistries: true,
+			Stdout:          os.Stdout,
+			Stderr:          os.Stderr,
+		})
+		if err != nil {
+			return fail(fmt.Errorf("installing packages: %w", err))
+		}
+		if code != 0 {
+			return fail(fmt.Errorf("installing packages exited with status %d", code))
 		}
 	}
 
@@ -289,6 +314,8 @@ func (d *daemon) handle(conn net.Conn) {
 		d.stopOnce.Do(func() { close(d.stop) })
 	case "exec":
 		d.execOne(conn, enc, req.Shell)
+	case "install":
+		d.installPackages(conn, enc, req.Packages)
 	case "write_file":
 		d.writeFile(enc, req.Path, req.Data)
 	case "read_file":
@@ -303,6 +330,36 @@ func (d *daemon) handle(conn net.Conn) {
 // execOne runs one command under the session policy, streaming output
 // frames to the client and echoing them to the session log (our stdout).
 func (d *daemon) execOne(conn net.Conn, enc *lockedEncoder, shell string) {
+	// The session policy, fixed at approval time. Never widened per exec.
+	d.stream(conn, enc, shell, d.state.Spec.AllowRegistries)
+}
+
+// installPackages runs the runtime's package manager for a mid-session
+// install. Only sessions approved with registry egress may do this — the
+// human already granted installs for the whole session; anything else
+// would widen the policy after approval, which nothing is allowed to do.
+func (d *daemon) installPackages(conn net.Conn, enc *lockedEncoder, pkgs []string) {
+	spec := d.state.Spec
+	if !spec.AllowRegistries {
+		enc.Encode(frame{Done: true, Exit: -1, Error: fmt.Sprintf(
+			"session %q was approved without package-registry egress, and an install now would widen that policy — declare the packages when starting a session (--pkg / \"packages\", part of the approval digest) or start one with registries allowed", spec.Name)})
+		return
+	}
+	rt, err := toolchain.Lookup(spec.Runtime)
+	var shell string
+	if err == nil {
+		shell, err = rt.InstallCommand(pkgs)
+	}
+	if err != nil {
+		enc.Encode(frame{Done: true, Exit: -1, Error: err.Error()})
+		return
+	}
+	d.stream(conn, enc, shell, true)
+}
+
+// stream executes one shell command and streams its output frames to the
+// client, echoing them to the session log (our stdout).
+func (d *daemon) stream(conn net.Conn, enc *lockedEncoder, shell string, allowRegistries bool) {
 	if strings.TrimSpace(shell) == "" {
 		enc.Encode(frame{Done: true, Exit: -1, Error: "empty command"})
 		return
@@ -323,10 +380,8 @@ func (d *daemon) execOne(conn net.Conn, enc *lockedEncoder, shell string) {
 
 	fmt.Printf("\n$ %s\n", shell)
 	code, err := d.inst.Exec(execCtx, sandbox.Command{
-		Shell: shell,
-		// The session policy, fixed at approval time. Never widened
-		// per exec.
-		AllowRegistries: d.state.Spec.AllowRegistries,
+		Shell:           shell,
+		AllowRegistries: allowRegistries,
 		Stdout:          io.MultiWriter(os.Stdout, &frameWriter{enc: enc, stream: "stdout"}),
 		Stderr:          io.MultiWriter(os.Stderr, &frameWriter{enc: enc, stream: "stderr"}),
 	})

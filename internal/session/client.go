@@ -49,6 +49,20 @@ func Ping(root, name string) (*State, error) {
 // and stderr, and returns the command's exit code. The session's approved
 // policy applies; nothing about an Exec can widen it.
 func Exec(ctx context.Context, root, name, shell string, stdout, stderr io.Writer) (int, error) {
+	return stream(ctx, root, name, request{Op: "exec", Shell: shell}, stdout, stderr)
+}
+
+// Install runs the session runtime's package manager for pkgs inside the
+// session. The daemon permits it only when the session was approved with
+// registry egress (--registries); otherwise it returns an error telling
+// the agent to propose the packages at preflight instead.
+func Install(ctx context.Context, root, name string, pkgs []string, stdout, stderr io.Writer) (int, error) {
+	return stream(ctx, root, name, request{Op: "install", Packages: pkgs}, stdout, stderr)
+}
+
+// stream sends one command-shaped request and relays its output frames
+// until the daemon reports the exit code.
+func stream(ctx context.Context, root, name string, req request, stdout, stderr io.Writer) (int, error) {
 	conn, err := dial(root, name)
 	if err != nil {
 		return -1, err
@@ -66,7 +80,7 @@ func Exec(ctx context.Context, root, name, shell string, stdout, stderr io.Write
 		}
 	}()
 
-	if err := json.NewEncoder(conn).Encode(request{Op: "exec", Shell: shell}); err != nil {
+	if err := json.NewEncoder(conn).Encode(req); err != nil {
 		return -1, err
 	}
 	dec := json.NewDecoder(conn)
