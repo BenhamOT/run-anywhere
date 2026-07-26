@@ -62,12 +62,9 @@ type Mount struct {
 	GuestPath string
 }
 
-// NetworkPolicy is deny-by-default egress control. The JSON tags are a
-// public API (emitted by `runanywhere plan --json`); rename with care.
+// NetworkPolicy is deny-by-default egress control derived from the approved
+// session spec; backends read it to build their in-guest egress rules.
 type NetworkPolicy struct {
-	// AllowRegistries permits well-known package registries; set only
-	// during install steps.
-	AllowRegistries bool `json:"allow_registries"`
 	// AllowHosts is the approved runtime allowlist of hostnames.
 	AllowHosts []string `json:"allow_hosts,omitempty"`
 }
@@ -79,10 +76,11 @@ type Command struct {
 	Shell string
 	// ExtraEnv overlays Spec.Env for this command only.
 	ExtraEnv map[string]string
-	// AllowRegistries widens egress to well-known package registries for
-	// this command only; the session daemon sets it on toolchain and
-	// package-install steps, and on user commands only when the approved
-	// spec allows registries.
+	// AllowRegistries lifts the egress lockdown for this command: the vz
+	// backend applies no deny-by-default firewall while it is set, which
+	// today means ALL egress, not just registries. The session daemon sets
+	// it on toolchain and package-install steps, and on user commands only
+	// when the approved spec allows registries.
 	AllowRegistries bool
 	Stdout          io.Writer
 	Stderr          io.Writer

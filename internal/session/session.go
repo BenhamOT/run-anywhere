@@ -46,10 +46,14 @@ type Spec struct {
 	RepoDir string `json:"repo_dir,omitempty"`
 	// Runtime names the toolchain provisioned in the guest before any
 	// command runs ("python3", "node", "python+uv"; empty = none — see
-	// internal/toolchain). Picking a runtime grants no capability: its
-	// setup commands are RunAnywhere-authored constants run once with
-	// install-phase egress before the first user command, so Runtime is
-	// excluded from the approval digest, like the name and timeouts.
+	// internal/toolchain). Picking a runtime grants no capability of its
+	// own: its setup commands are RunAnywhere-authored constants run once
+	// with install-phase egress before the first user command, so Runtime
+	// is excluded from the approval digest, like the name and timeouts.
+	// One exception: when Packages are declared the runtime selects the
+	// package manager that resolves those approved names, so Digest folds
+	// that manager in (see Digest) — an approved `pip install requests`
+	// must not be startable as `npm install requests` under one digest.
 	Runtime string `json:"runtime,omitempty"`
 	// Packages are dependencies installed with the runtime's package
 	// manager (pip, npm, gem) when the session starts, using
@@ -155,22 +159,38 @@ func (s *Spec) AppID() string {
 	return "session-" + s.Name
 }
 
-// Digest fingerprints the approval-relevant parts of a spec, mirroring
-// plan.Digest: `sandbox preflight` reports it, the human approves the
-// rendered summary, and `sandbox start --approved=<digest>` refuses to
-// boot if the policy changed since it was shown. The name and idle
-// timeout are operational knobs, not policy, and are excluded — renaming
-// a session must not require re-approval.
+// Digest fingerprints the approval-relevant parts of a spec: `sandbox
+// preflight` reports it, the human approves the rendered summary, and
+// `sandbox start --approved=<digest>` refuses to boot if the policy
+// changed since it was shown. The name and idle timeout are operational
+// knobs, not policy, and are excluded — renaming a session must not require
+// re-approval.
+//
+// The runtime is excluded too — with one carve-out. When packages are
+// declared, the runtime selects the package manager that resolves those
+// approved names ("requests" is a different package under pip, npm, and
+// gem), so the manager is folded into the digest: an approved `pip install
+// requests` cannot silently become `npm install requests` under the same
+// digest. A same-manager runtime swap (python3 ↔ python+uv, both pip) still
+// leaves the digest unchanged.
 func (s *Spec) Digest() string {
+	// Only relevant when packages ride the digest; empty otherwise so a
+	// runtime change on a package-less spec still needs no re-approval.
+	var packageManager string
+	if len(s.Packages) > 0 {
+		rt, _ := toolchain.Lookup(s.Runtime) // validated before Digest is used
+		packageManager = rt.PackageManager
+	}
 	payload := struct {
 		RepoDir         string            `json:"repo_dir"`
 		AllowHosts      []string          `json:"allow_hosts"`
 		AllowRegistries bool              `json:"allow_registries"`
 		Packages        []string          `json:"packages"`
+		PackageManager  string            `json:"package_manager"`
 		ForwardPorts    []int             `json:"forward_ports"`
 		SecretNames     []string          `json:"secret_names"`
 		SetEnv          map[string]string `json:"set_env"`
-	}{s.RepoDir, s.AllowHosts, s.AllowRegistries, s.Packages, s.ForwardPorts, s.SecretNames, s.SetEnv}
+	}{s.RepoDir, s.AllowHosts, s.AllowRegistries, s.Packages, packageManager, s.ForwardPorts, s.SecretNames, s.SetEnv}
 	b, err := json.Marshal(payload)
 	if err != nil {
 		panic(fmt.Sprintf("session digest: %v", err)) // plain data; cannot fail
@@ -178,9 +198,8 @@ func (s *Spec) Digest() string {
 	return fmt.Sprintf("sha256:%x", sha256.Sum256(b))
 }
 
-// Render is the human-readable approval summary for a session — the
-// session-model counterpart of preflight.Render, and the single source of
-// what a human sees before granting a session its policy.
+// Render is the human-readable approval summary for a session — the single
+// source of what a human sees before granting a session its policy.
 func (s *Spec) Render() string {
 	var b strings.Builder
 	w := func(format string, args ...any) { fmt.Fprintf(&b, format+"\n", args...) }
@@ -203,12 +222,19 @@ func (s *Spec) Render() string {
 	}
 
 	switch {
-	case s.AllowRegistries && len(s.AllowHosts) > 0:
-		w("  Network   %s, plus package registries (installs allowed", strings.Join(s.AllowHosts, ", "))
-		w("            for the whole session)")
 	case s.AllowRegistries:
-		w("  Network   package registries only (installs allowed for the")
-		w("            whole session)")
+		// Registries-on means the deny-by-default firewall is never
+		// applied (see internal/sandbox/vz), so egress is unrestricted for
+		// the whole session. Say so plainly rather than implying only
+		// package registries are reachable — the approval screen must not
+		// promise a containment the backend does not enforce.
+		w("  Network   ALL egress allowed for the whole session — every host,")
+		w("            not just package registries (the deny-by-default")
+		w("            firewall is off while installs are permitted)")
+		if len(s.AllowHosts) > 0 {
+			w("            (--allow %s adds nothing here — the allowlist is", strings.Join(s.AllowHosts, ", "))
+			w("            not enforced while registries are permitted)")
+		}
 	case len(s.AllowHosts) > 0:
 		w("  Network   %s — everything else denied", strings.Join(s.AllowHosts, ", "))
 	default:

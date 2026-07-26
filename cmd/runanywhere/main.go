@@ -45,6 +45,9 @@ Usage:
                                      (see "runanywhere sandbox help")
   runanywhere mcp [--log-file PATH]  serve the sandbox tools over MCP (stdio)
                                      for Claude Code, Claude Desktop, et al.
+  runanywhere secret <subcommand>    store secrets in the OS keychain for
+                                     sessions to inject by name (see
+                                     "runanywhere secret help")
   runanywhere selftest               boot a sandbox VM and verify exec + the
                                      egress policy end to end
   runanywhere version
@@ -70,6 +73,8 @@ func main() {
 		err = cmdSandboxDaemon(ctx, os.Args[2:])
 	case "mcp":
 		err = cmdMCP(ctx, os.Args[2:])
+	case "secret":
+		err = cmdSecret(ctx, os.Args[2:])
 	case "selftest":
 		err = cmdSelftest(ctx)
 	case "debugvm":

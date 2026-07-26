@@ -5,8 +5,13 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"os"
 	"strings"
 	"testing"
+	"time"
+
+	"runanywhere/internal/sandbox/sandboxtest"
+	"runanywhere/internal/session"
 )
 
 // harness runs a Server over in-memory pipes and lets tests do JSON-RPC
@@ -246,6 +251,67 @@ func TestExecuteCodeRejectsUnknownRuntime(t *testing.T) {
 	}))
 	if !isErr || !strings.Contains(text, "unknown runtime") {
 		t.Errorf("execute_code with a bogus runtime = %q (isError=%v)", text, isErr)
+	}
+}
+
+// TestExecuteCodeRefusesNonZeroGrantSession guards execute_code's core
+// contract: it auto-starts without approval only because it runs in a
+// zero-grant sandbox. If a session already holds the exec-<runtime> name
+// with a policy that grants something, execute_code must refuse to reuse it
+// rather than silently run model code under that grant.
+func TestExecuteCodeRefusesNonZeroGrantSession(t *testing.T) {
+	// os.MkdirTemp, not t.TempDir: the test name would push the session's
+	// unix socket path over the 104-byte limit on darwin.
+	root, err := os.MkdirTemp("", "ra-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(root) })
+
+	// A session claiming the exec-python3 name but with a real grant
+	// (registry egress) — exactly the collision execute_code must not honor.
+	spec := session.Spec{Name: "exec-python3", Runtime: "python3", AllowRegistries: true}
+	if spec.ZeroGrant() {
+		t.Fatal("test setup is wrong: spec must not be zero-grant")
+	}
+	if err := os.MkdirAll(session.Dir(root, spec.Name), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := session.SaveState(root, &session.State{Spec: spec, Created: time.Now(), Status: session.StatusStarting}); err != nil {
+		t.Fatal(err)
+	}
+	os.WriteFile(session.LogPath(root, spec.Name), []byte("boot\n"), 0o600)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- session.RunDaemon(ctx, root, spec.Name, sandboxtest.New()) }()
+	t.Cleanup(func() {
+		cancel()
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Error("daemon did not exit on ctx cancel")
+		}
+	})
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if _, err := session.Ping(root, spec.Name); err == nil {
+			break
+		}
+		select {
+		case err := <-done:
+			t.Fatalf("daemon exited during startup: %v", err)
+		default:
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("daemon never became ready")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	_, err = executeCode(ctx, root, "python3", "print(1)", 5*time.Second)
+	if err == nil || !strings.Contains(err.Error(), "not zero-grant") {
+		t.Fatalf("execute_code reused a granted session; want a zero-grant refusal, got: %v", err)
 	}
 }
 
