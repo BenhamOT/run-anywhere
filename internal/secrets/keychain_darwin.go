@@ -31,6 +31,13 @@ func (k *keychainStore) Get(app, name string) (string, error) {
 }
 
 func (k *keychainStore) Set(app, name, value string) error {
+	// security(1)'s -i parser is line-oriented, so a newline anywhere in the
+	// value would split the add command and store a truncated secret. Refuse
+	// loudly rather than corrupt silently. (name/app come from validated
+	// callers; the value is the one free-form field.)
+	if strings.ContainsAny(value, "\r\n") {
+		return fmt.Errorf("secret value must not contain newlines (the macOS keychain CLI cannot store a multi-line value this way)")
+	}
 	// The command goes via stdin (security -i) so the secret value
 	// never appears in the process argument list.
 	cmdLine := fmt.Sprintf("add-generic-password -U -s %s -a %s -w %s\n",

@@ -115,7 +115,7 @@ var specProperties = map[string]any{
 	},
 	"allow_registries": map[string]any{
 		"type":        "boolean",
-		"description": "Allow package-registry egress for the whole session so installs work. State this clearly when asking the human for approval.",
+		"description": "Allow ALL egress for the whole session (needed for installs): this turns OFF the deny-by-default firewall for the whole session — it is NOT limited to package registries. State this plainly when asking the human for approval.",
 	},
 	"forward_ports": map[string]any{
 		"type":        "array",
@@ -544,7 +544,17 @@ func executeCode(ctx context.Context, root, runtimeName, code string, timeout ti
 	}
 	name := "exec-" + sanitizeName(rt.Name)
 
-	if _, err := session.Ping(root, name); err != nil {
+	if st, err := session.Ping(root, name); err == nil {
+		// A session already holds this name. execute_code's safety story —
+		// and the reason it needs no human approval — is that it only ever
+		// runs in a zero-grant session (no network, no secrets, no host
+		// access). If something else claimed exec-<runtime> with a granting
+		// policy, reusing it would run this model-authored code under that
+		// grant, unapproved. Refuse rather than silently inherit it.
+		if !st.Spec.ZeroGrant() {
+			return "", fmt.Errorf("a session named %q already exists but is not zero-grant — execute_code only runs in a no-network/no-secrets/no-host sandbox and will not reuse a granted session; stop it with sandbox_stop %q, or run this code through preflight + sandbox_start instead", name, name)
+		}
+	} else {
 		spec := session.Spec{Name: name, Runtime: rt.Name}
 		if !spec.ZeroGrant() {
 			// Defensive: executeCode must never boot anything a human
@@ -557,7 +567,12 @@ func executeCode(ctx context.Context, root, runtimeName, code string, timeout ti
 		}
 	}
 
-	file := fmt.Sprintf("snippet-%d%s", time.Now().UnixNano(), rt.FileExt)
+	// One reused, hidden filename, overwritten each call — not a unique name
+	// per snippet. execute_code calls to a given session are serialized (the
+	// MCP server dispatches sequentially and the daemon serializes execs), so
+	// there is no race, and a fresh name every call would pile up files for
+	// the whole life of a long-running exec-<runtime> session.
+	file := ".snippet" + rt.FileExt
 	if err := session.WriteFile(root, name, file, []byte(code)); err != nil {
 		return "", err
 	}

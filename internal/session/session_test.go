@@ -97,13 +97,30 @@ func TestSpecDigest(t *testing.T) {
 		t.Error("digest ignored a package change — packages are a grant")
 	}
 
+	// With packages declared, the runtime selects the manager that resolves
+	// the approved names, so a manager change (pip→npm) MUST change the
+	// digest — otherwise an approved `pip install requests` could start as
+	// `npm install requests`, a different package.
+	npmPkgs := withPkgs
+	npmPkgs.Runtime = "node"
+	if npmPkgs.Digest() == withPkgs.Digest() {
+		t.Error("digest ignored the package manager — pip and npm resolve the same name differently")
+	}
+	// A same-manager runtime swap (python3 ↔ python+uv, both pip) must not
+	// force re-approval: nothing about the approved packages changed.
+	uvPkgs := withPkgs
+	uvPkgs.Runtime = "python+uv"
+	if uvPkgs.Digest() != withPkgs.Digest() {
+		t.Error("digest changed for a same-manager runtime swap (python3↔python+uv, both pip)")
+	}
+
 	renamed := s
 	renamed.Name = "other"
 	renamed.IdleSeconds = 60
 	renamed.MaxAgeSeconds = 3600
 	renamed.Runtime = "python3"
 	if renamed.Digest() != base {
-		t.Error("digest should not cover the name, timeouts, or runtime — they grant no capability")
+		t.Error("digest should not cover the name, timeouts, or runtime — with no packages, they grant no capability")
 	}
 }
 
@@ -114,10 +131,17 @@ func TestSpecRenderShowsPolicy(t *testing.T) {
 	s.Runtime = "python3"
 	s.Packages = []string{"requests", "numpy"}
 	out := s.Render()
-	for _, want := range []string{"api.anthropic.com", "package registries", "ANTHROPIC_API_KEY", "8000", s.RepoDir, "requests, numpy", "pip"} {
+	// testSpec sets AllowRegistries with an allowlist. Because registries-on
+	// disables the firewall entirely, the summary MUST state egress is fully
+	// open and MUST NOT imply the allowlist still constrains it — that gap is
+	// exactly the approval-legibility bug this pins.
+	for _, want := range []string{"ALL egress", "adds nothing", "api.anthropic.com", "ANTHROPIC_API_KEY", "8000", s.RepoDir, "requests, numpy", "pip"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("Render() missing %q:\n%s", want, out)
 		}
+	}
+	if strings.Contains(out, "registries only") {
+		t.Errorf("Render() still uses the misleading \"registries only\" wording:\n%s", out)
 	}
 }
 

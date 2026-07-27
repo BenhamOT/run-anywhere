@@ -46,8 +46,9 @@ meaningfully approve.
 
 Policy flags (fixed at start, shown at approval, never widened by an exec):
   --allow host1,host2   egress allowlist for every command (default: deny all)
-  --registries          allow package-registry egress for the whole session,
-                        so installs work; say so when asking for approval
+  --registries          allow ALL egress for the whole session so installs
+                        work — this turns off the deny-by-default firewall and
+                        is NOT limited to registries; say so when approving
   --pkg NAME            install NAME with the runtime's package manager when
                         the session starts (repeatable; part of the digest —
                         this is how an agent proposes dependencies)
@@ -124,7 +125,7 @@ func parseWithDir(fs *flag.FlagSet, args []string, required bool) (string, error
 func specFlags(fs *flag.FlagSet) func(dir string) (session.Spec, error) {
 	name := fs.String("name", "work", "session name")
 	allow := fs.String("allow", "", "comma-separated egress allowlist")
-	registries := fs.Bool("registries", false, "allow package-registry egress for the whole session")
+	registries := fs.Bool("registries", false, "allow ALL egress for the whole session so installs work (turns off the deny-by-default firewall; NOT limited to registries)")
 	runtime := fs.String("runtime", "", "toolchain to provision before any command runs (python3, python+uv, node, go, rust, ruby, bash)")
 	var pkgs stringList
 	fs.Var(&pkgs, "pkg", "package to install with the runtime's package manager at session start (repeatable; part of the approval digest)")

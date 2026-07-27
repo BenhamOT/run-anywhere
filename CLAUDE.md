@@ -21,7 +21,7 @@ A session is a **fixed, human-approved policy** (`session.Spec`) plus one VM hel
 - **repo dir** — a local checkout (or a fetched GitHub URL) mounted read-write at `/app`; absent, a private scratch workspace that dies with the session
 - **runtime** — a toolchain provisioned at boot (`python3`, `python+uv`, `node`, `go`, `rust`, `ruby`, `bash`); grants no capability, so it is not part of the approval digest
 - **packages** — dependencies the agent proposes; installed at boot by the runtime's package manager (pip, npm, gem) with install-phase egress. Agent-chosen code entering the guest IS a grant: the list rides the approval summary and the digest
-- **network** — egress allowlist (deny-by-default), and/or `--registries` for session-wide package-registry access
+- **network** — egress allowlist (deny-by-default), and/or `--registries`, which today turns the egress firewall OFF for the whole session (all egress, not just registries — see the known gap in the status section)
 - **secrets** — names only; values resolved from the OS keychain / environment, injected as env vars, never on disk or argv
 - **ports** — guest ports forwarded to localhost
 - plus operational knobs (idle timeout, max-age lifetime cap) that grant nothing
@@ -33,9 +33,9 @@ Approval has two forms, same facts: the interactive TTY prompt on `sandbox start
 This is the headline feature, not a footnote. A user who wanted convenience alone has cheaper options; the reason to reach for RunAnywhere is that it will run code you have not read.
 
 - Untrusted code + agent-proposed specs = treat every repo and every agent request as potentially adversarial toward the human's machine and toward the approval flow.
-- Strict, legible sandbox policy: no host filesystem access except the approved repo dir; runtime network deny-by-default except the approved allowlist; registry egress only where approved (session-wide or boot-time installs).
+- Strict, legible sandbox policy: no host filesystem access except the approved repo dir; runtime network deny-by-default except the approved allowlist. Install egress is approved explicitly — boot-time package installs, or session-wide via `--registries` (which today opens ALL egress for the session, not just registries; see the known gap).
 - **Pre-flight approval screen** before anything runs — a human-readable summary ("This session wants: your repo mounted at /app, packages requests and numpy via pip, network access to api.anthropic.com, your ANTHROPIC_API_KEY") with a digest that start refuses to boot without.
-- Secrets live in the OS keychain, injected as env vars at launch, scoped per-app.
+- Secrets live in the OS keychain (`runanywhere secret set` stores them there, reading the value from stdin so it never touches argv), injected as env vars at launch, scoped per-app.
 - Agent-supplied package names pass a strict character-set validator and are quoted into RunAnywhere-authored install commands — no flag smuggling, no shell syntax.
 
 ## Build order and current status (updated 2026-07-23)
@@ -88,10 +88,13 @@ packages); the approval contract (digest, no-skip) carried over unchanged.
 Build-failure recovery likewise lives with the external assistant debugging
 through sessions — there is no LLM call anywhere in RunAnywhere.
 
-Known gaps within the done steps: install-phase egress is still unrestricted
-(registry allowlist not yet enforced), and firewall IPs are pinned at apply
-time (CDN rotation mid-run gets blocked). See the README for debugging notes
-on the vz backend.
+Known gaps within the done steps: install/registry egress is unrestricted —
+there is no registry allowlist, so a session approved with `--registries` runs
+with the egress firewall off for ALL of its user commands, not just the install
+phase (the approval screen and `--registries` help now say this plainly rather
+than implying "registries only"). Firewall IPs are also pinned at apply time
+(CDN rotation mid-run gets blocked). See the README for debugging notes on the
+vz backend.
 
 ### Positioning risks to keep in view
 
@@ -126,7 +129,8 @@ step completes.
 ### The flow of a session
 
 `cmd/runanywhere/main.go` dispatches; `sandboxcmd.go` holds the session
-CLI; `mcpcmd.go` serves the same surface over MCP.
+CLI; `mcpcmd.go` serves the same surface over MCP; `secretcmd.go` is the
+`secret set` command that seeds the keychain.
 
 1. `internal/fetch` — only when the target is a github.com URL: resolves
    it to a local cache dir via tarball download + extraction (deliberately
@@ -176,7 +180,11 @@ clonefile_other.go) so the package compiles on every platform.
 - Packages are a grant: agent-proposed package lists must stay in the
   approval summary and the digest, and the only agent input that reaches
   an install command line is a package name that passed
-  `toolchain.ValidatePackages`.
+  `toolchain.ValidatePackages`. When packages are declared the digest also
+  folds in the runtime's package manager (pip/npm/gem), so an approved
+  `pip install requests` cannot be started as `npm install requests` (a
+  different package) under the same digest — the runtime is otherwise
+  excluded from the digest.
 - Secret values exist only in memory and as sandbox env vars: never on
   disk, never in argv, never in the repo dir, never in MCP tool traffic
   (names only).
@@ -187,6 +195,11 @@ clonefile_other.go) so the package compiles on every platform.
   (`session.GuestAppDir`, mirrored by the vz backend's constant).
 - Session file ops never reach outside the workspace mount
   (symlink-escape safe, 8 MB cap).
+- `execute_code` only ever runs in a zero-grant session — that is what lets
+  it auto-start with no approval. It must verify this on *every* path: when
+  reusing an existing `exec-<runtime>` session it re-checks
+  `state.Spec.ZeroGrant()` and refuses a session something else claimed with
+  a grant, not just when booting a fresh one.
 
 Per-package docs live in `docs/` (one markdown file per internal
 package, plus an index); keep them current when a package's surface or
