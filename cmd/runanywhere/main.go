@@ -15,6 +15,8 @@ import (
 	"strings"
 	"syscall"
 
+	"runanywhere/internal/egress"
+	"runanywhere/internal/egress/registry"
 	"runanywhere/internal/sandbox"
 	"runanywhere/internal/sandbox/vz"
 
@@ -132,12 +134,12 @@ func cmdSelftest(ctx context.Context) error {
 	defer inst.Close(context.WithoutCancel(ctx))
 
 	// Phase 1: basic exec + repo mount, during the permissive
-	// install phase (AllowRegistries).
+	// provision phase.
 	code, err := inst.Exec(ctx, sandbox.Command{
-		Shell:           "uname -a && head -2 /etc/os-release && echo repo says: $(cat hello.txt)",
-		AllowRegistries: true,
-		Stdout:          os.Stdout,
-		Stderr:          os.Stderr,
+		Shell:  "uname -a && head -2 /etc/os-release && echo repo says: $(cat hello.txt)",
+		Phase:  sandbox.PhaseProvision,
+		Stdout: os.Stdout,
+		Stderr: os.Stderr,
 	})
 	if err != nil {
 		return err
@@ -146,21 +148,21 @@ func cmdSelftest(ctx context.Context) error {
 		return fmt.Errorf("selftest command exited with status %d", code)
 	}
 
-	// Phase 2: network policy. Install phase reaches anywhere; the run
-	// phase must reach only the allowlist (example.com here).
-	curl := func(url string, registries bool) (int, error) {
+	// Phase 2: network policy. The provision phase reaches anywhere; the
+	// run phase must reach only the allowlist (example.com here).
+	curl := func(url string, phase sandbox.Phase) (int, error) {
 		return inst.Exec(ctx, sandbox.Command{
-			Shell:           fmt.Sprintf("curl -sS -m 10 -o /dev/null %s", url),
-			AllowRegistries: registries,
-			Stdout:          os.Stdout,
-			Stderr:          os.Stderr,
+			Shell:  fmt.Sprintf("curl -sS -m 10 -o /dev/null %s", url),
+			Phase:  phase,
+			Stdout: os.Stdout,
+			Stderr: os.Stderr,
 		})
 	}
-	if code, err := curl("https://www.google.com", true); err != nil || code != 0 {
-		return fmt.Errorf("install-phase egress to google.com should work (status %d, err %v)", code, err)
+	if code, err := curl("https://www.google.com", sandbox.PhaseProvision); err != nil || code != 0 {
+		return fmt.Errorf("provision-phase egress to google.com should work (status %d, err %v)", code, err)
 	}
-	fmt.Println("Install phase: open egress OK.")
-	if code, err := curl("https://example.com", false); err != nil || code != 0 {
+	fmt.Println("Provision phase: open egress OK.")
+	if code, err := curl("https://example.com", sandbox.PhaseRun); err != nil || code != 0 {
 		inst.Exec(ctx, sandbox.Command{
 			Shell:  "sudo -n nft list ruleset; resolvectl dns 2>&1 | head -3; curl -v -m 8 -o /dev/null https://example.com 2>&1 | tail -8",
 			Stdout: os.Stdout, Stderr: os.Stderr,
@@ -168,12 +170,87 @@ func cmdSelftest(ctx context.Context) error {
 		return fmt.Errorf("run-phase egress to allowlisted example.com should work (status %d, err %v)", code, err)
 	}
 	fmt.Println("Run phase: allowlisted host reachable.")
-	if code, err := curl("https://www.google.com", false); err != nil || code == 0 {
+	if code, err := curl("https://www.google.com", sandbox.PhaseRun); err != nil || code == 0 {
 		return fmt.Errorf("run-phase egress to google.com should be BLOCKED (status %d, err %v)", code, err)
 	}
 	fmt.Println("Run phase: non-allowlisted host blocked.")
 
+	if err := selftestRegistryScope(ctx, backend); err != nil {
+		return err
+	}
+
 	fmt.Println("Selftest passed: VM booted, repo mounted, exec + network policy verified.")
+	return nil
+}
+
+// selftestRegistryScope proves that a registries-approved session is
+// confined to its package registries rather than running unfirewalled.
+// It needs its own instance: the run-phase lockdown is one-way, so the
+// policy cannot be changed on the sandbox the caller already locked down.
+func selftestRegistryScope(ctx context.Context, backend sandbox.Backend) error {
+	repoDir, err := os.MkdirTemp("", "runanywhere-selftest-reg-")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(repoDir)
+
+	fmt.Println("Registry scope: creating a second sandbox…")
+	inst, err := backend.Create(ctx, sandbox.Spec{
+		AppName: "selftest-registries",
+		RepoDir: repoDir,
+		Network: sandbox.NetworkPolicy{
+			// Deliberately no AllowHosts: the ONLY egress this session
+			// was approved for is its package registries.
+			AllowRegistries: true,
+			RegistryHosts:   registry.HostNames("pip"),
+			ProvisionHosts:  registry.Provision().Hosts(),
+		},
+	})
+	if err != nil {
+		return err
+	}
+	defer inst.Close(context.WithoutCancel(ctx))
+
+	exec := func(shell string, phase sandbox.Phase) (int, error) {
+		return inst.Exec(ctx, sandbox.Command{
+			Shell: shell, Phase: phase,
+			Stdout: os.Stdout, Stderr: os.Stderr,
+		})
+	}
+	run := func(shell string) (int, error) { return exec(shell, sandbox.PhaseRun) }
+
+	// Bootstrap pip in the provision phase, before the lockdown latches.
+	// This is what the session daemon does for a pip runtime, and it is
+	// the step that needs the apt mirrors in ProvisionHosts rather than
+	// any registry host.
+	if code, err := exec(`command -v pip3 >/dev/null 2>&1 || (sudo apt-get update -q && sudo apt-get install -y -q python3-pip)`, sandbox.PhaseProvision); err != nil || code != 0 {
+		return fmt.Errorf("provision-phase pip bootstrap failed (status %d, err %v)", code, err)
+	}
+
+	// This first run-phase command triggers the lockdown, which is the
+	// behaviour under test: before this change a registries session never
+	// firewalled at all.
+	if code, err := run("curl -sS -m 15 -o /dev/null https://pypi.org"); err != nil || code != 0 {
+		inst.Exec(ctx, sandbox.Command{
+			Shell:  "sudo -n nft list ruleset | head -20",
+			Phase:  sandbox.PhaseRun,
+			Stdout: os.Stdout, Stderr: os.Stderr,
+		})
+		return fmt.Errorf("registries session should reach pypi.org (status %d, err %v)", code, err)
+	}
+	fmt.Println("Registry scope: approved registry reachable.")
+
+	if code, err := run("curl -sS -m 10 -o /dev/null https://www.google.com"); err != nil || code == 0 {
+		return fmt.Errorf("registries session must NOT reach google.com — that is the all-egress bug this closes (status %d, err %v)", code, err)
+	}
+	fmt.Println("Registry scope: non-registry host blocked (registries no longer means all egress).")
+
+	// No pipe here: a pipeline would report the last stage's status and
+	// silently pass even when pip is missing or the install fails.
+	if code, err := run("pip3 install --user --break-system-packages requests"); err != nil || code != 0 {
+		return fmt.Errorf("a registries session should still be able to install (status %d, err %v)", code, err)
+	}
+	fmt.Println("Registry scope: pip install works under the scoped policy.")
 	return nil
 }
 
@@ -207,15 +284,24 @@ func cmdDebugVM(ctx context.Context, args []string) error {
 		}
 		shell := line
 		if rest, ok := strings.CutPrefix(line, ":firewall "); ok {
-			script := vz.DebugFirewallScript(strings.Split(rest, ","))
+			policy, err := egress.NewPolicy(strings.Split(rest, ","))
+			if err != nil {
+				fmt.Printf("### bad policy: %v\n", err)
+				continue
+			}
+			script, err := vz.DebugFirewallScript(policy)
+			if err != nil {
+				fmt.Printf("### %v\n", err)
+				continue
+			}
 			shell = "sudo -n sh -c '" + strings.ReplaceAll(script, "'", `'\''`) + "'"
 			fmt.Println("### applying firewall policy")
 		}
 		code, err := inst.Exec(ctx, sandbox.Command{
-			Shell:           shell,
-			AllowRegistries: true, // never trigger the automatic policy
-			Stdout:          os.Stdout,
-			Stderr:          os.Stderr,
+			Shell:  shell,
+			Phase:  sandbox.PhaseProvision, // never trigger the automatic policy
+			Stdout: os.Stdout,
+			Stderr: os.Stderr,
 		})
 		fmt.Printf("### exit=%d err=%v\n", code, err)
 	}

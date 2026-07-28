@@ -25,12 +25,49 @@ paths), `Env` (injected at exec time, includes secrets, passed literally,
 never written to disk by the backend), `ExpandEnv` (like Env but
 shell-expanded in the guest — never secrets), and `Network`.
 
-`NetworkPolicy` is deny-by-default egress: `AllowRegistries` (package
-registries, install phase only) and `AllowHosts` (the approved runtime
-allowlist). `Command.AllowRegistries` widens egress per command; the
-session daemon sets it on toolchain-provisioning and package-install
-steps, and on user commands only when the approved spec allows
-registries — that decision belongs to the session layer, not backends.
+## NetworkPolicy and Phase — who may reach what, and when
+
+`NetworkPolicy` is deny-by-default egress, and it is deliberately
+self-sufficient: between its fields and a `Command`'s `Phase`, a backend
+has everything it needs to pick the right allowlist and no reason to
+invent a host of its own. That is what makes "backends never widen the
+spec" mechanical rather than a convention.
+
+- `AllowHosts` — the approved runtime allowlist, already canonical (see
+  [egress](egress.md)). May contain single-label wildcards; the vz
+  backend refuses those rather than silently ignoring them.
+- `AllowRegistries` — the human approved package-registry egress for the
+  whole session, so `RegistryHosts` apply to user commands too.
+- `RegistryHosts` — the *expansion* of that grant (pypi.org and
+  files.pythonhosted.org for pip, and so on). The session layer computes
+  it so a backend never has to guess which registry a runtime uses.
+- `ProvisionHosts` — what RunAnywhere's own toolchain setup reaches (apt
+  mirrors, the uv installer). Provision phase only, never user code.
+
+`Command.Phase` is **not** a grant — it selects among sets the approved
+policy already contains. `PhaseProvision` is a RunAnywhere-authored setup
+or install step; `PhaseRun` is agent code. The session daemon assigns it:
+provision for toolchain and boot-time installs, run for everything an
+agent asks for, including mid-session installs (a registries-approved
+session already has the registry hosts in its run-phase allowlist, so
+they need no extra reach).
+
+`NetworkPolicy.EgressFor(phase) (egress.Policy, error)` is the single
+place that mapping lives — **build rules from it, not from the fields**,
+so a backend cannot disagree with the approval screen. It fails rather
+than falling back to something permissive: a policy that will not parse
+is one nothing should run under.
+
+| Phase | Allowlist |
+| --- | --- |
+| `PhaseProvision` | `AllowHosts` + `ProvisionHosts` + `RegistryHosts` |
+| `PhaseRun` | `AllowHosts`, plus `RegistryHosts` only if `AllowRegistries` |
+
+Reaching `PhaseRun` locks the policy down for the rest of the instance's
+life. **Known gap:** the vz backend applies its ruleset only on the first
+`PhaseRun` command, so `EgressFor(PhaseProvision)` is computed and not
+enforced — provisioning and boot-time installs currently run with
+unrestricted egress. See the known-gaps list in `CLAUDE.md`.
 
 ## Backend selection (select.go)
 

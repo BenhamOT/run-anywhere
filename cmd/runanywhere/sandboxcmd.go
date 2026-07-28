@@ -40,21 +40,26 @@ The positional argument is optional: a local dir is mounted read-write at
 dir first — preflight reports the resolved dir, and approval binds to it.
 Without either, the session gets a private scratch workspace at /app. A
 session that asks for nothing — no dir, no network, no registries, no
-packages, no secrets, no forwarded ports — is "zero-grant" and starts
-without the approval step, because there is nothing a human could
-meaningfully approve.
+packages, no secrets, no capabilities, no forwarded ports — is
+"zero-grant" and starts without the approval step, because there is
+nothing a human could meaningfully approve.
 
 Policy flags (fixed at start, shown at approval, never widened by an exec):
   --allow host1,host2   egress allowlist for every command (default: deny all)
-  --registries          allow ALL egress for the whole session so installs
-                        work — this turns off the deny-by-default firewall and
-                        is NOT limited to registries; say so when approving
+  --registries          add the runtime's package registries to the allowlist
+                        for the whole session, so installs work at any time.
+                        The deny-by-default firewall stays on; the approval
+                        screen lists the exact hosts this grants
   --pkg NAME            install NAME with the runtime's package manager when
                         the session starts (repeatable; part of the digest —
                         this is how an agent proposes dependencies)
   --forward P           forward guest port P to localhost (repeatable)
   --secret NAME         inject secret NAME from the keychain/environment as an
                         env var; value never touches disk or argv (repeatable)
+  --capability NAME     grant a named agent capability — a scoped egress
+                        allowlist plus the secrets its connector reads, e.g.
+                        email-gmail or llm-anthropic (repeatable; part of the
+                        digest). For an agent that runs inside the box.
   --setenv K=V          extra env for every command, $-expanded in the guest
                         (repeatable; never put secret values here)
   --runtime NAME        toolchain provisioned before any command runs
@@ -125,7 +130,7 @@ func parseWithDir(fs *flag.FlagSet, args []string, required bool) (string, error
 func specFlags(fs *flag.FlagSet) func(dir string) (session.Spec, error) {
 	name := fs.String("name", "work", "session name")
 	allow := fs.String("allow", "", "comma-separated egress allowlist")
-	registries := fs.Bool("registries", false, "allow ALL egress for the whole session so installs work (turns off the deny-by-default firewall; NOT limited to registries)")
+	registries := fs.Bool("registries", false, "let the session reach its runtime's package registries at any time, so installs work mid-session (the deny-by-default firewall stays on; see the approval screen for the exact hosts)")
 	runtime := fs.String("runtime", "", "toolchain to provision before any command runs (python3, python+uv, node, go, rust, ruby, bash)")
 	var pkgs stringList
 	fs.Var(&pkgs, "pkg", "package to install with the runtime's package manager at session start (repeatable; part of the approval digest)")
@@ -135,6 +140,8 @@ func specFlags(fs *flag.FlagSet) func(dir string) (session.Spec, error) {
 	fs.Var(&forwards, "forward", "guest port to forward to localhost (repeatable)")
 	var secretNames stringList
 	fs.Var(&secretNames, "secret", "secret name to inject from keychain/env (repeatable)")
+	var caps stringList
+	fs.Var(&caps, "capability", "named agent capability to grant, e.g. email-gmail (scoped egress + secrets; repeatable; part of the digest)")
 	var setenv stringList
 	fs.Var(&setenv, "setenv", "K=V env for every command, $-expanded in the guest (repeatable)")
 
@@ -155,6 +162,7 @@ func specFlags(fs *flag.FlagSet) func(dir string) (session.Spec, error) {
 			Runtime:         *runtime,
 			Packages:        pkgs,
 			AllowRegistries: *registries,
+			Capabilities:    caps,
 			ForwardPorts:    forwards,
 			SecretNames:     secretNames,
 			MaxAgeSeconds:   int(maxAge.Seconds()),
@@ -212,6 +220,9 @@ func makeSessionPreflight(spec session.Spec) sessionPreflight {
 	}
 	for _, p := range spec.Packages {
 		flags = append(flags, "--pkg "+p)
+	}
+	for _, c := range spec.Capabilities {
+		flags = append(flags, "--capability "+c)
 	}
 	for _, p := range spec.ForwardPorts {
 		flags = append(flags, fmt.Sprintf("--forward %d", p))
@@ -347,7 +358,7 @@ func cmdSandboxStart(ctx context.Context, args []string) error {
 		}
 	}
 
-	secretValues, err := session.ResolveSecrets(secrets.NewStore(), spec.AppID(), spec.SecretNames)
+	secretValues, err := session.ResolveSecrets(secrets.NewStore(), spec.AppID(), spec.EffectiveSecretNames())
 	if err != nil {
 		return err
 	}

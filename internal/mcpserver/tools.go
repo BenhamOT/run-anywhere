@@ -13,6 +13,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"runanywhere/internal/capability"
 	"runanywhere/internal/fetch"
 	"runanywhere/internal/secrets"
 	"runanywhere/internal/session"
@@ -28,6 +29,7 @@ type specArgs struct {
 	Packages        []string          `json:"packages"`
 	AllowHosts      []string          `json:"allow_hosts"`
 	AllowRegistries bool              `json:"allow_registries"`
+	Capabilities    []string          `json:"capabilities"`
 	ForwardPorts    []int             `json:"forward_ports"`
 	Secrets         []string          `json:"secrets"`
 	SetEnv          map[string]string `json:"set_env"`
@@ -53,6 +55,7 @@ func (a *specArgs) spec(ctx context.Context) (session.Spec, error) {
 		Packages:        a.Packages,
 		AllowHosts:      a.AllowHosts,
 		AllowRegistries: a.AllowRegistries,
+		Capabilities:    a.Capabilities,
 		ForwardPorts:    a.ForwardPorts,
 		SecretNames:     a.Secrets,
 		SetEnv:          a.SetEnv,
@@ -111,11 +114,16 @@ var specProperties = map[string]any{
 	"allow_hosts": map[string]any{
 		"type":        "array",
 		"items":       map[string]any{"type": "string"},
-		"description": "Egress allowlist (hostnames). Everything else is denied.",
+		"description": "Egress allowlist: bare hostnames, e.g. [\"api.anthropic.com\"]. No scheme, port, or path. Everything else is denied.",
 	},
 	"allow_registries": map[string]any{
 		"type":        "boolean",
-		"description": "Allow ALL egress for the whole session (needed for installs): this turns OFF the deny-by-default firewall for the whole session — it is NOT limited to package registries. State this plainly when asking the human for approval.",
+		"description": "Let the session reach its runtime's package registries (pypi, npmjs, rubygems) at any time, so packages can be installed mid-session rather than only at start. The deny-by-default firewall stays on and the exact hosts appear on the approval summary. Prefer declaring `packages` up front; ask for this only when the work genuinely needs to install as it goes.",
+	},
+	"capabilities": map[string]any{
+		"type":        "array",
+		"items":       map[string]any{"type": "string"},
+		"description": "Named agent capabilities to grant an agent running INSIDE the sandbox — each a scoped egress allowlist plus the secret names its connector reads (e.g. read Gmail and draft replies). Rides the approval summary and digest. Available: " + strings.Join(capability.Names(), ", ") + ".",
 	},
 	"forward_ports": map[string]any{
 		"type":        "array",
@@ -172,7 +180,7 @@ func sessionTools() []tool {
 				"Returns a human-readable summary and an approval digest. You MUST show the summary to the human verbatim " +
 				"and get their explicit approval before calling sandbox_start with the digest. Never invent or reuse a digest " +
 				"the human has not seen the summary for. Exception: a zero-grant policy (no repo_dir, no network, no " +
-				"registries, no packages, no secrets, no forwarded ports) needs no approval — the result says so.",
+				"registries, no packages, no secrets, no capabilities, no forwarded ports) needs no approval — the result says so.",
 			schema: schema(nil, specProperties),
 			call: func(ctx context.Context, args json.RawMessage) (string, error) {
 				var a specArgs
@@ -194,7 +202,7 @@ func sessionTools() []tool {
 		{
 			name: "sandbox_start",
 			description: "Boot a sandbox session (a local VM with the declared policy). Any policy that grants something — " +
-				"a repo dir, network, registries, packages, secrets, forwarded ports — requires the digest from preflight after the " +
+				"a repo dir, network, registries, packages, secrets, capabilities, forwarded ports — requires the digest from preflight after the " +
 				"human approved the summary, and refuses to start if the policy changed. A zero-grant policy starts without " +
 				"a digest. Booting takes ~1–2 minutes (longer on first use while the guest image downloads).",
 			schema: schema(nil, merge(specProperties, map[string]any{
@@ -220,7 +228,7 @@ func sessionTools() []tool {
 				case !spec.ZeroGrant():
 					return "", fmt.Errorf("this policy grants capabilities, so it needs human approval: call preflight, show the summary to the human, and pass the digest as approved")
 				}
-				secretValues, err := session.ResolveSecrets(secrets.NewStore(), spec.AppID(), spec.SecretNames)
+				secretValues, err := session.ResolveSecrets(secrets.NewStore(), spec.AppID(), spec.EffectiveSecretNames())
 				if err != nil {
 					return "", err
 				}

@@ -93,9 +93,10 @@ func RunDaemon(ctx context.Context, root, name string, backend sandbox.Backend) 
 	}
 
 	// Secrets arrive via our own environment; consume and drop them
-	// before anything else runs so they exist only in this map.
+	// before anything else runs so they exist only in this map. Iterate the
+	// effective set so a capability's credential is picked up too.
 	secretValues := map[string]string{}
-	for _, sname := range spec.SecretNames {
+	for _, sname := range spec.EffectiveSecretNames() {
 		key := SecretEnvPrefix + sname
 		if v := os.Getenv(key); v != "" {
 			secretValues[sname] = v
@@ -138,10 +139,10 @@ func RunDaemon(ctx context.Context, root, name string, backend sandbox.Backend) 
 	for _, step := range rt.Setup {
 		fmt.Printf("[session %s] provisioning runtime %s: $ %s\n", name, rt.Name, step)
 		code, err := inst.Exec(ctx, sandbox.Command{
-			Shell:           step,
-			AllowRegistries: true,
-			Stdout:          os.Stdout,
-			Stderr:          os.Stderr,
+			Shell:  step,
+			Phase:  sandbox.PhaseProvision,
+			Stdout: os.Stdout,
+			Stderr: os.Stderr,
 		})
 		if err != nil {
 			return fail(fmt.Errorf("provisioning runtime %s: %w", rt.Name, err))
@@ -161,10 +162,10 @@ func RunDaemon(ctx context.Context, root, name string, backend sandbox.Backend) 
 		}
 		fmt.Printf("[session %s] installing packages: $ %s\n", name, installCmd)
 		code, err := inst.Exec(ctx, sandbox.Command{
-			Shell:           installCmd,
-			AllowRegistries: true,
-			Stdout:          os.Stdout,
-			Stderr:          os.Stderr,
+			Shell:  installCmd,
+			Phase:  sandbox.PhaseProvision,
+			Stdout: os.Stdout,
+			Stderr: os.Stderr,
 		})
 		if err != nil {
 			return fail(fmt.Errorf("installing packages: %w", err))
@@ -330,8 +331,10 @@ func (d *daemon) handle(conn net.Conn) {
 // execOne runs one command under the session policy, streaming output
 // frames to the client and echoing them to the session log (our stdout).
 func (d *daemon) execOne(conn net.Conn, enc *lockedEncoder, shell string) {
-	// The session policy, fixed at approval time. Never widened per exec.
-	d.stream(conn, enc, shell, d.state.Spec.AllowRegistries)
+	// Agent-authored code always runs in the run phase; which hosts that
+	// resolves to was fixed at approval time and lives in the spec's
+	// network policy, not here.
+	d.stream(conn, enc, shell, sandbox.PhaseRun)
 }
 
 // installPackages runs the runtime's package manager for a mid-session
@@ -354,12 +357,16 @@ func (d *daemon) installPackages(conn net.Conn, enc *lockedEncoder, pkgs []strin
 		enc.Encode(frame{Done: true, Exit: -1, Error: err.Error()})
 		return
 	}
-	d.stream(conn, enc, shell, true)
+	// A mid-session install stays in the run phase: this session was
+	// approved with registry egress, so the registry hosts are already in
+	// its run-phase allowlist. Nothing here needs — or is able — to widen
+	// the policy, which is what keeps the backend's lockdown one-way.
+	d.stream(conn, enc, shell, sandbox.PhaseRun)
 }
 
 // stream executes one shell command and streams its output frames to the
 // client, echoing them to the session log (our stdout).
-func (d *daemon) stream(conn net.Conn, enc *lockedEncoder, shell string, allowRegistries bool) {
+func (d *daemon) stream(conn net.Conn, enc *lockedEncoder, shell string, phase sandbox.Phase) {
 	if strings.TrimSpace(shell) == "" {
 		enc.Encode(frame{Done: true, Exit: -1, Error: "empty command"})
 		return
@@ -380,10 +387,10 @@ func (d *daemon) stream(conn net.Conn, enc *lockedEncoder, shell string, allowRe
 
 	fmt.Printf("\n$ %s\n", shell)
 	code, err := d.inst.Exec(execCtx, sandbox.Command{
-		Shell:           shell,
-		AllowRegistries: allowRegistries,
-		Stdout:          io.MultiWriter(os.Stdout, &frameWriter{enc: enc, stream: "stdout"}),
-		Stderr:          io.MultiWriter(os.Stderr, &frameWriter{enc: enc, stream: "stderr"}),
+		Shell:  shell,
+		Phase:  phase,
+		Stdout: io.MultiWriter(os.Stdout, &frameWriter{enc: enc, stream: "stdout"}),
+		Stderr: io.MultiWriter(os.Stderr, &frameWriter{enc: enc, stream: "stderr"}),
 	})
 	f := frame{Done: true, Exit: code}
 	if err != nil && !errors.Is(err, context.Canceled) {

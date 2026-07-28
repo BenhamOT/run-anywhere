@@ -15,21 +15,31 @@ process owning one `sandbox.Instance`:
   session dir and mounts that instead — it lives and dies with the
   session), optional runtime (a toolchain from `internal/toolchain`
   provisioned before any command), optional **packages** (installed by
-  the runtime's package manager at boot with install-phase egress — the
+  the runtime's package manager at boot in the provision phase — the
   way an agent proposes dependencies), egress allowlist, whether package
-  registries are reachable (`AllowRegistries`, session-wide — the
-  install/run phase split doesn't exist in an interactive session, so
-  registry access is a declared, approved property instead), forwarded
-  guest ports, secret *names*, extra `$`-expanded env, idle timeout,
-  and an optional hard lifetime cap (`MaxAgeSeconds`).
+  registries are reachable (`AllowRegistries`, session-wide: an
+  interactive session can install at any point, so registry access is a
+  declared, approved property rather than something the daemon infers
+  per command — `RegistryHosts()` expands it to the concrete hosts that
+  ride the summary and the digest), **capabilities**
+  (named bundles of scoped egress + secrets for an agent running inside the
+  box — see `internal/capability`), forwarded guest ports, secret *names*,
+  extra `$`-expanded env, idle timeout, and an optional hard lifetime cap
+  (`MaxAgeSeconds`). `EffectiveHosts()` / `EffectiveSecretNames()` fold each
+  capability's expansion into the enforced egress allowlist and injected
+  secrets, so a capability's hosts are genuinely what the firewall confines to.
+  `Validate()` canonicalises `AllowHosts` and `Capabilities` **in place** (see
+  [egress](egress.md)), so a re-spelling is never mistaken for a policy change;
+  it also rejects wildcard hosts, which no backend can enforce yet.
 - `Spec.Digest()` — sha256 over the approval-relevant fields (everything
   except name, timeouts, and runtime — those grant no capability;
-  packages ARE covered): `sandbox preflight` reports it, the human
-  approves the rendered summary, `sandbox start --approved=<digest>`
-  refuses on mismatch.
+  packages AND capabilities ARE covered, capabilities by name and by their
+  expanded hosts/secrets so editing what a capability grants forces
+  re-approval): `sandbox preflight` reports it, the human approves the
+  rendered summary, `sandbox start --approved=<digest>` refuses on mismatch.
 - `Spec.ZeroGrant()` — true when the spec asks for nothing a human
   could meaningfully approve: no repo dir, no egress, no registries, no
-  packages, no secrets, no forwarded ports. Zero-grant sessions start
+  packages, no secrets, no capabilities, no forwarded ports. Zero-grant sessions start
   **without the digest ceremony** (CLI and MCP alike); anything above
   zero-grant keeps it in full. This is what makes the code-interpreter
   shape (`execute_code` over MCP) a single tool call.
@@ -52,7 +62,7 @@ process — hidden `sandbox-daemon` command — with stdout/stderr pointed
 at `session.log`, then polls state + socket until ready, streaming boot
 progress. `RunDaemon` (daemon.go) creates the workspace if needed,
 boots the VM, provisions the spec's runtime (fixed, RunAnywhere-authored
-setup commands run with install-phase egress), installs the spec's
+setup commands run in `sandbox.PhaseProvision`), installs the spec's
 approved packages the same way (a command built by `internal/toolchain`
 from the digest-covered list — the session's own policy, including a
 zero-grant deny-all, applies to everything after), forwards ports, then
@@ -62,8 +72,11 @@ connection (`ping`, `exec`, `install`, `stop`, `write_file`,
 ending in a `done` frame with the exit code. The `install` op runs the
 runtime's package manager for a mid-session install and is refused
 unless the session was approved with `AllowRegistries` — that grant
-already covers installs; anything else would widen the policy. Clients (client.go) are used by both
-`cmd/runanywhere` and `internal/mcpserver`.
+already covers installs; anything else would widen the policy. It runs in
+`PhaseRun` like any other agent-driven command, because a
+registries-approved session already has the registry hosts in its
+run-phase allowlist and so needs no extra reach. Clients (client.go) are
+used by both `cmd/runanywhere` and `internal/mcpserver`.
 
 The file ops are host-side IO on the workspace mount — the same bytes
 the guest sees at `/app` — capped at 8 MB per transfer and scoped
@@ -89,9 +102,10 @@ by `hostPath`/`resolveUnder`, which resolve component by component.
 
 ## Invariants
 
-- An `exec` can never widen the policy: every exec runs with the spec's
-  `AllowRegistries` and the instance's allowlist, decided at approval
-  time. There is no per-exec network escape hatch, by design. Runtime
+- An `exec` can never widen the policy: every exec runs in `PhaseRun`
+  under the instance's allowlist, decided at approval time. A phase is not
+  a grant — it only selects among host sets the approved policy already
+  contains — so there is no per-exec network escape hatch, by design. Runtime
   provisioning happens once at boot, before the socket serves — it is
   not an exec and takes no agent input. Package installs take agent
   input but only through the validated package-name alphabet

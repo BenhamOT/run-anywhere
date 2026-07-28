@@ -25,12 +25,32 @@ project's hard constraint). This is the only real backend so far;
 ## Egress enforcement (firewall.go)
 
 When execution transitions from install (registry access) to run, the
-backend applies a deny-by-default nftables policy inside the guest:
-loopback, established flows, DNS to the NAT gateway, and the resolved
-IPs of the policy's allowed hostnames. Known limitations (also in the
-README): allowed hostnames are pinned to IPs at apply time (CDN rotation
-mid-run gets blocked), install-phase egress is unrestricted rather than
-registry-only, and open DNS to the gateway is a covert-channel risk.
+On the first `PhaseRun` command the backend applies a deny-by-default
+nftables policy inside the guest, built from
+`NetworkPolicy.EgressFor(PhaseRun)` (see [sandbox](sandbox.md)): loopback,
+established flows, `tcp sport 22` so the SSH control channel survives the
+drop, DNS to the NAT gateway, and the resolved IPs of the policy's allowed
+hostnames. The lockdown is one-way — nothing lifts it for the life of the
+instance — and keying it on the phase rather than a registry flag is what
+makes it fire in every session.
+
+The renderer **refuses** wildcard patterns rather than skipping them: it
+pins resolved addresses and cannot express "any single label under
+example.com", and a line that reads as a grant on the approval screen
+while enforcing nothing is worse than a session that fails to start.
+
+Known limitations (also in `CLAUDE.md`'s known-gaps list):
+
+- **The provision phase is not firewalled at all.** No ruleset is applied
+  until the first `PhaseRun` command, so toolchain setup and boot-time
+  package installs run with unrestricted egress — `EgressFor(PhaseProvision)`
+  and `ProvisionHosts` are computed and currently discarded. `selftest`
+  asserts this present-day behaviour.
+- Allowed hostnames are pinned to IPs at apply time, so CDN rotation
+  mid-run gets blocked; IPv4-only (`getent ahostsv4` / `ip daddr`).
+- Open DNS to the gateway is a covert-channel risk.
+- `ip daddr accept` is IP-granular, so it over-approves co-hosted domains
+  and every port on an allowed address.
 
 ## Build & platform notes
 

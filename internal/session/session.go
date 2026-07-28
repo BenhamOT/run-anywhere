@@ -25,6 +25,9 @@ import (
 	"strings"
 	"time"
 
+	"runanywhere/internal/capability"
+	"runanywhere/internal/egress"
+	"runanywhere/internal/egress/registry"
 	"runanywhere/internal/sandbox"
 	"runanywhere/internal/toolchain"
 )
@@ -68,6 +71,14 @@ type Spec struct {
 	// lockdown is never applied, so grant it only to sessions that need
 	// to install dependencies — and say so at approval time.
 	AllowRegistries bool `json:"allow_registries"`
+	// Capabilities are named agent capabilities this session grants — e.g.
+	// "email-gmail" (see internal/capability). Each expands into an egress
+	// allowlist scoped to that service plus the secret names its connector
+	// reads: EffectiveHosts and EffectiveSecretNames fold that expansion
+	// into the enforced policy, and both the names and their expansion ride
+	// the approval summary and the digest. A capability grants egress and a
+	// secret, so a spec that names any is never zero-grant.
+	Capabilities []string `json:"capabilities,omitempty"`
 	// ForwardPorts are guest ports forwarded to localhost once the VM is
 	// up, so a server started by an exec is reachable from the host.
 	ForwardPorts []int `json:"forward_ports,omitempty"`
@@ -108,6 +119,30 @@ func (s *Spec) Validate() error {
 			return fmt.Errorf("forward port %d out of range", p)
 		}
 	}
+	if err := capability.Validate(s.Capabilities); err != nil {
+		return err
+	}
+	// Canonicalise in place for the same reason as the allowlist below: the
+	// digest must pin the grants, not their spelling.
+	s.Capabilities = capability.Canonical(s.Capabilities)
+	// Canonicalise the allowlist in place, so Digest, Render, and the
+	// backend can never disagree about what was approved: "API.Example.Com"
+	// and "api.example.com" must be one policy and one digest, not two.
+	policy, err := egress.NewPolicy(s.AllowHosts)
+	if err != nil {
+		return err
+	}
+	for _, p := range policy.Patterns() {
+		if p.Wildcard() {
+			// The language parses wildcards because a name-aware
+			// enforcement layer will use them; today's backend resolves
+			// names to addresses and cannot. Refuse rather than accept a
+			// grant that would appear on the approval screen and enforce
+			// nothing.
+			return fmt.Errorf("egress host %q: wildcards are not supported yet — list the exact hostnames this session needs", p)
+		}
+	}
+	s.AllowHosts = policy.Hosts()
 	return nil
 }
 
@@ -145,7 +180,48 @@ func (s *Spec) ZeroGrant() bool {
 		!s.AllowRegistries &&
 		len(s.Packages) == 0 &&
 		len(s.SecretNames) == 0 &&
+		len(s.Capabilities) == 0 &&
 		len(s.ForwardPorts) == 0
+}
+
+// EffectiveHosts is the full egress allowlist the session actually runs
+// under: the explicit AllowHosts plus every host contributed by its
+// Capabilities, deduped and sorted. This is what sandboxSpec hands the
+// firewall, so a capability's scoped hosts are genuinely enforced.
+func (s *Spec) EffectiveHosts() []string {
+	capHosts, _ := capability.Expand(s.Capabilities)
+	return unionSorted(s.AllowHosts, capHosts)
+}
+
+// EffectiveSecretNames is every secret the session injects: the explicit
+// SecretNames plus those its Capabilities read, deduped and sorted. Secret
+// resolution and the daemon's env-injection loop use this, not the raw
+// SecretNames, so a capability's credential reaches the guest.
+func (s *Spec) EffectiveSecretNames() []string {
+	_, capSecrets := capability.Expand(s.Capabilities)
+	return unionSorted(s.SecretNames, capSecrets)
+}
+
+// unionSorted merges two string slices, deduped and sorted. It returns nil
+// for an empty union so a capability-free spec's effective set is identical
+// to its explicit set.
+func unionSorted(a, b []string) []string {
+	if len(a) == 0 && len(b) == 0 {
+		return nil
+	}
+	set := make(map[string]struct{}, len(a)+len(b))
+	for _, v := range a {
+		set[v] = struct{}{}
+	}
+	for _, v := range b {
+		set[v] = struct{}{}
+	}
+	out := make([]string, 0, len(set))
+	for v := range set {
+		out = append(out, v)
+	}
+	sort.Strings(out)
+	return out
 }
 
 // AppID is the keychain scope for the session's secrets: per-checkout
@@ -173,6 +249,11 @@ func (s *Spec) AppID() string {
 // requests` cannot silently become `npm install requests` under the same
 // digest. A same-manager runtime swap (python3 ↔ python+uv, both pip) still
 // leaves the digest unchanged.
+//
+// Registry access rides the digest the way capabilities do: by the flag AND
+// by its expansion (see RegistryHosts). Once "registries" means a concrete
+// list of hosts rather than "all egress", editing that list changes what was
+// granted, so it has to force re-approval.
 func (s *Spec) Digest() string {
 	// Only relevant when packages ride the digest; empty otherwise so a
 	// runtime change on a package-less spec still needs no re-approval.
@@ -181,16 +262,37 @@ func (s *Spec) Digest() string {
 		rt, _ := toolchain.Lookup(s.Runtime) // validated before Digest is used
 		packageManager = rt.PackageManager
 	}
+	// Capabilities ride the digest by name AND by expansion: folding the
+	// names distinguishes two equally-scoped capabilities, and folding the
+	// expanded hosts/secrets means editing what a capability grants (adding
+	// a host to email-gmail) changes the digest and forces re-approval.
+	// Canonicalised here as well as in Validate, so a spec built in code
+	// cannot produce a digest that disagrees with the one a human approved.
+	capNames := capability.Canonical(s.Capabilities)
+	capHosts, capSecrets := capability.Expand(s.Capabilities)
+	// The allowlist is folded in canonical form so that re-spelling a host
+	// is not a policy change. Validate has normally already done this in
+	// place; doing it again here means a spec built in code — a test, a
+	// future caller — cannot produce a digest that disagrees with the one
+	// the human approved.
+	allowHosts := s.AllowHosts
+	if policy, err := egress.NewPolicy(allowHosts); err == nil {
+		allowHosts = policy.Hosts()
+	}
 	payload := struct {
 		RepoDir         string            `json:"repo_dir"`
 		AllowHosts      []string          `json:"allow_hosts"`
 		AllowRegistries bool              `json:"allow_registries"`
+		RegistryHosts   []string          `json:"registry_hosts"`
 		Packages        []string          `json:"packages"`
 		PackageManager  string            `json:"package_manager"`
 		ForwardPorts    []int             `json:"forward_ports"`
 		SecretNames     []string          `json:"secret_names"`
 		SetEnv          map[string]string `json:"set_env"`
-	}{s.RepoDir, s.AllowHosts, s.AllowRegistries, s.Packages, packageManager, s.ForwardPorts, s.SecretNames, s.SetEnv}
+		Capabilities    []string          `json:"capabilities"`
+		CapHosts        []string          `json:"cap_hosts"`
+		CapSecrets      []string          `json:"cap_secrets"`
+	}{s.RepoDir, allowHosts, s.AllowRegistries, s.RegistryHosts(), s.Packages, packageManager, s.ForwardPorts, s.SecretNames, s.SetEnv, capNames, capHosts, capSecrets}
 	b, err := json.Marshal(payload)
 	if err != nil {
 		panic(fmt.Sprintf("session digest: %v", err)) // plain data; cannot fail
@@ -221,28 +323,51 @@ func (s *Spec) Render() string {
 		w("            installed with %s from package registries when the session starts", rt.PackageManager)
 	}
 
-	switch {
-	case s.AllowRegistries:
-		// Registries-on means the deny-by-default firewall is never
-		// applied (see internal/sandbox/vz), so egress is unrestricted for
-		// the whole session. Say so plainly rather than implying only
-		// package registries are reachable — the approval screen must not
-		// promise a containment the backend does not enforce.
-		w("  Network   ALL egress allowed for the whole session — every host,")
-		w("            not just package registries (the deny-by-default")
-		w("            firewall is off while installs are permitted)")
-		if len(s.AllowHosts) > 0 {
-			w("            (--allow %s adds nothing here — the allowlist is", strings.Join(s.AllowHosts, ", "))
-			w("            not enforced while registries are permitted)")
+	// Capabilities are the headline grant of an agent-in-a-box: a named
+	// bundle of scoped egress + secrets. Render each with its summary,
+	// scopes, and the secret it needs; the Network and Secrets lines below
+	// then show the effective union the guest is actually confined to.
+	if len(s.Capabilities) > 0 {
+		w("  Capabilities")
+		for _, name := range s.Capabilities {
+			c, err := capability.Lookup(name)
+			if err != nil {
+				w("            %s — (unknown)", name)
+				continue
+			}
+			w("            %s — %s", c.Name, c.Summary)
+			if len(c.Scopes) > 0 {
+				w("              scopes: %s", strings.Join(c.Scopes, "; "))
+			}
+			if len(c.SecretNames) > 0 {
+				w("              needs secret: %s", strings.Join(c.SecretNames, ", "))
+			}
 		}
-	case len(s.AllowHosts) > 0:
-		w("  Network   %s — everything else denied", strings.Join(s.AllowHosts, ", "))
-	default:
-		w("  Network   none — all egress denied")
 	}
 
-	if len(s.SecretNames) > 0 {
-		w("  Secrets   %s — injected as env vars, values never on disk", strings.Join(s.SecretNames, ", "))
+	hosts := s.EffectiveHosts()
+	if len(hosts) > 0 {
+		w("  Network   %s — everything else denied", strings.Join(hosts, ", "))
+	} else {
+		w("  Network   none — all egress denied")
+	}
+	// Registry egress is a separate, narrower line rather than a caveat on
+	// the one above, because it now grants a specific list of hosts instead
+	// of switching the firewall off. What it does NOT narrow is worth
+	// spelling out: the packages themselves are still agent-chosen code
+	// entering the VM, which is why the package list is approved separately.
+	if s.AllowRegistries {
+		if regHosts := s.RegistryHosts(); len(regHosts) > 0 {
+			w("  Installs  %s — reachable all session so packages can be", strings.Join(regHosts, ", "))
+			w("            installed at any time (they run code inside the VM)")
+		} else {
+			w("  Installs  allowed, but runtime %q has no package manager, so this", rt.Name)
+			w("            grants no additional network access")
+		}
+	}
+
+	if secretNames := s.EffectiveSecretNames(); len(secretNames) > 0 {
+		w("  Secrets   %s — injected as env vars, values never on disk", strings.Join(secretNames, ", "))
 	}
 	if len(s.ForwardPorts) > 0 {
 		ports := make([]string, len(s.ForwardPorts))
@@ -303,8 +428,29 @@ func (s *Spec) sandboxSpec(secretValues map[string]string, appDir string) sandbo
 		RepoDir:   appDir,
 		Env:       secretValues,
 		ExpandEnv: expand,
-		Network:   sandbox.NetworkPolicy{AllowHosts: s.AllowHosts},
+		Network: sandbox.NetworkPolicy{
+			AllowHosts:      s.EffectiveHosts(),
+			AllowRegistries: s.AllowRegistries,
+			RegistryHosts:   s.RegistryHosts(),
+			ProvisionHosts:  registry.Provision().Hosts(),
+		},
 	}
+}
+
+// RegistryHosts is the expansion of this spec's registry grant: the hosts
+// its package manager fetches from, or none when the spec installs nothing.
+// Like a capability's hosts, the expansion — not just the boolean — rides
+// the approval summary and the digest, so editing what "registries" reaches
+// forces re-approval.
+func (s *Spec) RegistryHosts() []string {
+	if !s.AllowRegistries && len(s.Packages) == 0 {
+		return nil
+	}
+	rt, err := toolchain.Lookup(s.Runtime)
+	if err != nil {
+		return nil // an invalid runtime fails earlier, in Validate
+	}
+	return registry.HostNames(rt.PackageManager)
 }
 
 // GuestAppDir is where the workspace (repo checkout or scratch dir)

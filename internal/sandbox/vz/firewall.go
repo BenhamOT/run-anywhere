@@ -3,6 +3,8 @@ package vz
 import (
 	"fmt"
 	"strings"
+
+	"runanywhere/internal/egress"
 )
 
 // renderFirewallScript returns a root shell script that applies the
@@ -20,7 +22,20 @@ import (
 //
 // The script installs nftables first if the image lacks it — it runs
 // while egress is still permissive, before the drop policy lands.
-func renderFirewallScript(allowHosts []string) string {
+//
+// Wildcard patterns are rejected rather than skipped: this renderer has no
+// way to express "any single label under example.com" in terms of resolved
+// addresses, and an entry that reads as a grant on the approval screen
+// while enforcing nothing is worse than a failed session. Wildcards become
+// legal when enforcement moves to a name-aware guard.
+func renderFirewallScript(policy egress.Policy) (string, error) {
+	allowHosts := policy.Hosts()
+	for _, p := range policy.Patterns() {
+		if p.Wildcard() {
+			return "", fmt.Errorf("egress host %q cannot be enforced by this backend: it resolves names to addresses at apply time and has no way to match a wildcard", p)
+		}
+	}
+
 	var b strings.Builder
 	b.WriteString("set -e\n")
 	b.WriteString("export DEBIAN_FRONTEND=noninteractive\n")
@@ -54,11 +69,11 @@ func renderFirewallScript(allowHosts []string) string {
 	b.WriteString("echo '}'\n")
 	b.WriteString("echo '}'\n")
 	b.WriteString("} | nft -f -\n")
-	return b.String()
+	return b.String(), nil
 }
 
 // DebugFirewallScript exposes the rendered policy script for the hidden
 // `debugvm` command. Debug/diagnostic use only.
-func DebugFirewallScript(allowHosts []string) string {
-	return renderFirewallScript(allowHosts)
+func DebugFirewallScript(policy egress.Policy) (string, error) {
+	return renderFirewallScript(policy)
 }

@@ -6,7 +6,10 @@ package sandbox
 
 import (
 	"context"
+	"fmt"
 	"io"
+
+	"runanywhere/internal/egress"
 )
 
 // Backend creates isolated environments on a particular platform.
@@ -64,9 +67,83 @@ type Mount struct {
 
 // NetworkPolicy is deny-by-default egress control derived from the approved
 // session spec; backends read it to build their in-guest egress rules.
+//
+// It is deliberately self-sufficient: between these fields and a Command's
+// Phase, a backend has everything it needs to pick the right allowlist for
+// any command it is handed, and no reason to invent a host of its own. That
+// is what keeps "backends must not widen the spec" mechanically true rather
+// than a convention.
 type NetworkPolicy struct {
-	// AllowHosts is the approved runtime allowlist of hostnames.
+	// AllowHosts is the approved runtime allowlist, in canonical form
+	// (see internal/egress). It may contain single-label wildcards.
 	AllowHosts []string `json:"allow_hosts,omitempty"`
+	// AllowRegistries reports that the human approved package-registry
+	// egress for the whole session, so RegistryHosts apply to user
+	// commands and not just to provisioning.
+	AllowRegistries bool `json:"allow_registries,omitempty"`
+	// RegistryHosts is the expansion of that grant — the package
+	// registries the session's package manager fetches from. The session
+	// layer computes it so the backend never has to guess which registry
+	// a runtime uses.
+	RegistryHosts []string `json:"registry_hosts,omitempty"`
+	// ProvisionHosts are what RunAnywhere's own toolchain setup commands
+	// reach. They apply during PhaseProvision only and are never available
+	// to user code.
+	ProvisionHosts []string `json:"provision_hosts,omitempty"`
+}
+
+// Phase distinguishes who authored the command being run, which is what
+// decides the egress allowlist it runs under. It is not a grant: the sets a
+// phase selects among all come from the approved NetworkPolicy.
+type Phase int
+
+const (
+	// PhaseProvision is a RunAnywhere-authored setup or install step —
+	// toolchain provisioning and boot-time package installs. It runs under
+	// the provision and registry hosts in addition to the session's own
+	// allowlist.
+	PhaseProvision Phase = iota
+	// PhaseRun is user (agent) code. It runs under the session allowlist,
+	// plus the registry hosts only when the approved spec allows
+	// registries. Reaching this phase locks the policy down for the rest
+	// of the instance's life.
+	PhaseRun
+)
+
+func (p Phase) String() string {
+	if p == PhaseProvision {
+		return "provision"
+	}
+	return "run"
+}
+
+// EgressFor is the allowlist a command in phase p runs under. Backends must
+// build their rules from this rather than reading the fields directly: it is
+// the single place the phase-to-hosts mapping lives, so a backend cannot
+// disagree with the approval screen about what a session may reach.
+//
+// It returns an error rather than falling back to something permissive — a
+// policy that will not parse is one nothing should be allowed to run under.
+func (n NetworkPolicy) EgressFor(p Phase) (egress.Policy, error) {
+	base, err := egress.NewPolicy(n.AllowHosts)
+	if err != nil {
+		return egress.Policy{}, fmt.Errorf("session allowlist: %w", err)
+	}
+	registries, err := egress.NewPolicy(n.RegistryHosts)
+	if err != nil {
+		return egress.Policy{}, fmt.Errorf("registry allowlist: %w", err)
+	}
+	if p == PhaseProvision {
+		provision, err := egress.NewPolicy(n.ProvisionHosts)
+		if err != nil {
+			return egress.Policy{}, fmt.Errorf("provisioning allowlist: %w", err)
+		}
+		return base.Merge(provision).Merge(registries), nil
+	}
+	if n.AllowRegistries {
+		return base.Merge(registries), nil
+	}
+	return base, nil
 }
 
 // Command is one command to run inside an instance.
@@ -76,12 +153,12 @@ type Command struct {
 	Shell string
 	// ExtraEnv overlays Spec.Env for this command only.
 	ExtraEnv map[string]string
-	// AllowRegistries lifts the egress lockdown for this command: the vz
-	// backend applies no deny-by-default firewall while it is set, which
-	// today means ALL egress, not just registries. The session daemon sets
-	// it on toolchain and package-install steps, and on user commands only
-	// when the approved spec allows registries.
-	AllowRegistries bool
-	Stdout          io.Writer
-	Stderr          io.Writer
+	// Phase selects which of NetworkPolicy's host sets this command runs
+	// under. The session daemon sets PhaseProvision on toolchain and
+	// package-install steps and PhaseRun on everything an agent asks for;
+	// a command can never widen the approved policy, only pick the phase
+	// the session layer assigned it.
+	Phase  Phase
+	Stdout io.Writer
+	Stderr io.Writer
 }

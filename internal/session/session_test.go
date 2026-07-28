@@ -5,10 +5,12 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
 
+	"runanywhere/internal/sandbox"
 	"runanywhere/internal/sandbox/sandboxtest"
 )
 
@@ -68,6 +70,7 @@ func TestZeroGrant(t *testing.T) {
 		{Name: "g", AllowRegistries: true},
 		{Name: "g", Runtime: "python3", Packages: []string{"requests"}},
 		{Name: "g", SecretNames: []string{"KEY"}},
+		{Name: "g", Capabilities: []string{"email-gmail"}},
 		{Name: "g", ForwardPorts: []int{8000}},
 	}
 	for _, s := range granting {
@@ -118,9 +121,168 @@ func TestSpecDigest(t *testing.T) {
 	renamed.Name = "other"
 	renamed.IdleSeconds = 60
 	renamed.MaxAgeSeconds = 3600
-	renamed.Runtime = "python3"
 	if renamed.Digest() != base {
-		t.Error("digest should not cover the name, timeouts, or runtime — with no packages, they grant no capability")
+		t.Error("digest should not cover the name or the timeouts — they grant no capability")
+	}
+
+	// The runtime stays excluded when it selects nothing a human approved:
+	// no packages to resolve, no registries to reach.
+	plain := Spec{Name: "p", RepoDir: t.TempDir()}
+	plainBase := plain.Digest()
+	plain.Runtime = "python3"
+	if plain.Digest() != plainBase {
+		t.Error("digest covered the runtime on a spec that grants neither packages nor registries")
+	}
+
+	// But once registry egress is granted, the runtime chooses WHICH
+	// registries are reachable — pypi for pip, npmjs for npm. That is a
+	// different network grant under the same approval, so it must change
+	// the digest, for the same reason the package manager does.
+	pipReg := Spec{Name: "r", RepoDir: t.TempDir(), Runtime: "python3", AllowRegistries: true}
+	npmReg := pipReg
+	npmReg.Runtime = "node"
+	if pipReg.Digest() == npmReg.Digest() {
+		t.Error("digest ignored the runtime on a registries session — pip and npm reach different hosts")
+	}
+	// And the expansion itself rides the digest, not just the flag: editing
+	// what a registry grant reaches must force re-approval.
+	if len(pipReg.RegistryHosts()) == 0 {
+		t.Fatal("a pip session with registries should expand to registry hosts")
+	}
+
+	// Capabilities are a grant: naming one, and swapping which one, must
+	// change the digest so approval binds to the exact scoped egress + secrets.
+	withCap := s
+	withCap.Capabilities = []string{"email-gmail"}
+	if withCap.Digest() == base {
+		t.Error("digest ignored a capability — capabilities are a grant")
+	}
+	twoCaps := s
+	twoCaps.Capabilities = []string{"email-gmail", "llm-anthropic"}
+	if twoCaps.Digest() == withCap.Digest() {
+		t.Error("digest ignored an added capability")
+	}
+}
+
+func TestCapabilityGrantsRenderAndEffective(t *testing.T) {
+	s := Spec{
+		Name:         "email-agent",
+		Runtime:      "python3",
+		Capabilities: []string{"email-gmail", "llm-anthropic"},
+		AllowHosts:   []string{"api.anthropic.com"}, // duplicates llm-anthropic's host
+		SecretNames:  []string{"EXTRA_TOKEN"},
+	}
+	if err := s.Validate(); err != nil {
+		t.Fatalf("Validate: %v", err)
+	}
+	if s.ZeroGrant() {
+		t.Error("a spec with capabilities must never be zero-grant")
+	}
+
+	// Effective egress is the union of explicit + capability hosts, deduped.
+	hosts := s.EffectiveHosts()
+	seen := map[string]int{}
+	for _, h := range hosts {
+		seen[h]++
+	}
+	if seen["api.anthropic.com"] != 1 {
+		t.Errorf("EffectiveHosts did not dedupe the shared host: %v", hosts)
+	}
+	for _, want := range []string{"gmail.googleapis.com", "api.anthropic.com"} {
+		if seen[want] == 0 {
+			t.Errorf("EffectiveHosts missing %q: %v", want, hosts)
+		}
+	}
+	// Effective secrets fold in the capabilities' credentials.
+	secretSet := map[string]bool{}
+	for _, n := range s.EffectiveSecretNames() {
+		secretSet[n] = true
+	}
+	for _, want := range []string{"GMAIL_OAUTH_TOKEN", "ANTHROPIC_API_KEY", "EXTRA_TOKEN"} {
+		if !secretSet[want] {
+			t.Errorf("EffectiveSecretNames missing %q: %v", want, s.EffectiveSecretNames())
+		}
+	}
+
+	// The approval screen names the capability, its promise, its secret, and
+	// shows the concrete hosts the firewall will enforce.
+	out := s.Render()
+	for _, want := range []string{"Capabilities", "email-gmail", "Read Gmail", "never sends", "GMAIL_OAUTH_TOKEN", "gmail.googleapis.com"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("Render() missing %q:\n%s", want, out)
+		}
+	}
+}
+
+// The digest must pin what a capability grants, not how the agent spelled it.
+// Case, ordering, and a repeated name all describe the same policy and the
+// same EffectiveHosts, so they must all approve under one digest — otherwise a
+// human is asked to re-approve a session that changed in no way, which is how
+// digest mismatches stop meaning anything.
+func TestCapabilitySpellingDoesNotChangeDigest(t *testing.T) {
+	canonical := Spec{Name: "c", Capabilities: []string{"email-gmail", "llm-anthropic"}}
+	if err := canonical.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	want := canonical.Digest()
+
+	for _, caps := range [][]string{
+		{"llm-anthropic", "email-gmail"},
+		{"EMAIL-GMAIL", "Llm-Anthropic"},
+		{"email-gmail", "llm-anthropic", "email-gmail"},
+	} {
+		s := Spec{Name: "c", Capabilities: caps}
+		if err := s.Validate(); err != nil {
+			t.Fatalf("Validate(%v): %v", caps, err)
+		}
+		if got := s.Digest(); got != want {
+			t.Errorf("Digest(%v) = %s, want %s — spelling changed the digest", caps, got, want)
+		}
+		// Validate canonicalises in place, so Render and the preflight flag
+		// list show the same thing the digest covers.
+		if !reflect.DeepEqual(s.Capabilities, canonical.Capabilities) {
+			t.Errorf("Validate(%v) left Capabilities = %v, want %v", caps, s.Capabilities, canonical.Capabilities)
+		}
+	}
+
+	// Digest canonicalises independently of Validate, so a spec built in
+	// code cannot disagree with the one a human approved.
+	unvalidated := Spec{Name: "c", Capabilities: []string{"LLM-ANTHROPIC", "email-gmail"}}
+	if got := unvalidated.Digest(); got != want {
+		t.Errorf("unvalidated Digest = %s, want %s", got, want)
+	}
+
+	// Distinct grants must still be distinct.
+	one := Spec{Name: "c", Capabilities: []string{"email-gmail"}}
+	if err := one.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	if one.Digest() == want {
+		t.Error("dropping a capability did not change the digest")
+	}
+}
+
+// TestCapabilityExpandsEgress proves the wiring end-to-end: a session granted
+// a capability boots a backend instance whose enforced allowlist contains the
+// capability's hosts (via sandboxSpec → EffectiveHosts).
+func TestCapabilityExpandsEgress(t *testing.T) {
+	spec := Spec{Name: "email-agent", Runtime: "python3", Capabilities: []string{"email-gmail"}}
+	root, backend := startTestDaemon(t, spec)
+
+	if _, err := Exec(context.Background(), root, "email-agent", "true", &bytes.Buffer{}, &bytes.Buffer{}); err != nil {
+		t.Fatal(err)
+	}
+	if len(backend.Created) != 1 {
+		t.Fatalf("Created = %d, want 1", len(backend.Created))
+	}
+	got := map[string]bool{}
+	for _, h := range backend.Created[0].Network.AllowHosts {
+		got[h] = true
+	}
+	for _, want := range []string{"gmail.googleapis.com", "oauth2.googleapis.com"} {
+		if !got[want] {
+			t.Errorf("capability host %q not in the enforced allowlist %v", want, backend.Created[0].Network.AllowHosts)
+		}
 	}
 }
 
@@ -131,17 +293,50 @@ func TestSpecRenderShowsPolicy(t *testing.T) {
 	s.Runtime = "python3"
 	s.Packages = []string{"requests", "numpy"}
 	out := s.Render()
-	// testSpec sets AllowRegistries with an allowlist. Because registries-on
-	// disables the firewall entirely, the summary MUST state egress is fully
-	// open and MUST NOT imply the allowlist still constrains it — that gap is
-	// exactly the approval-legibility bug this pins.
-	for _, want := range []string{"ALL egress", "adds nothing", "api.anthropic.com", "ANTHROPIC_API_KEY", "8000", s.RepoDir, "requests, numpy", "pip"} {
+	for _, want := range []string{"api.anthropic.com", "ANTHROPIC_API_KEY", "8000", s.RepoDir, "requests, numpy", "pip"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("Render() missing %q:\n%s", want, out)
 		}
 	}
-	if strings.Contains(out, "registries only") {
-		t.Errorf("Render() still uses the misleading \"registries only\" wording:\n%s", out)
+}
+
+// Registry access used to switch the egress firewall off for the whole
+// session, so the summary had to admit the allowlist was inert. Now it
+// expands to a named set of hosts, and both facts must be on the screen:
+// the allowlist still binds, and the registries are a separate, listed
+// grant. This is the assertion that keeps the screen honest in both
+// directions — it fails if the wording regresses to the old claim, and it
+// fails if a future change stops showing what registries actually reach.
+func TestRegistriesRenderAsScopedHosts(t *testing.T) {
+	s := testSpec(t, "work")
+	s.Runtime = "python3"
+	out := s.Render()
+
+	for _, want := range []string{
+		"api.anthropic.com — everything else denied",
+		"pypi.org",
+		"files.pythonhosted.org",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("Render() missing %q:\n%s", want, out)
+		}
+	}
+	for _, forbidden := range []string{"ALL egress", "adds nothing", "NOT enforced", "registries only"} {
+		if strings.Contains(out, forbidden) {
+			t.Errorf("Render() still claims %q — registry egress is scoped now:\n%s", forbidden, out)
+		}
+	}
+}
+
+// A runtime with no package manager gains no hosts from --registries. The
+// screen must say that rather than imply an unnamed grant.
+func TestRegistriesWithoutPackageManagerGrantNothing(t *testing.T) {
+	s := Spec{Name: "sh", Runtime: "bash", AllowRegistries: true}
+	if got := s.RegistryHosts(); len(got) != 0 {
+		t.Errorf("RegistryHosts() = %v, want none for a runtime with no package manager", got)
+	}
+	if out := s.Render(); !strings.Contains(out, "no package manager") {
+		t.Errorf("Render() should say the grant adds no network access:\n%s", out)
 	}
 }
 
@@ -224,8 +419,69 @@ func TestDaemonExecStreamsAndAppliesPolicy(t *testing.T) {
 	if len(backend.Execs) != 1 {
 		t.Fatalf("Execs = %d, want 1", len(backend.Execs))
 	}
-	if got := backend.Execs[0]; got.Shell != "echo hi" || !got.AllowRegistries {
-		t.Errorf("exec = %+v, want shell 'echo hi' with the session's AllowRegistries=true", got)
+	if got := backend.Execs[0]; got.Shell != "echo hi" || got.Phase != sandbox.PhaseRun {
+		t.Errorf("exec = %+v, want shell 'echo hi' in the run phase", got)
+	}
+	if !created.Network.AllowRegistries {
+		t.Error("Network.AllowRegistries did not reach the backend")
+	}
+}
+
+// The backend must receive the registry grant already expanded. If it had to
+// map a runtime to its registries itself, that mapping would live outside the
+// approved spec — which is exactly how a backend ends up widening a policy.
+func TestRegistryExpansionReachesBackend(t *testing.T) {
+	spec := Spec{Name: "reghosts", Runtime: "python3", RepoDir: t.TempDir(), AllowRegistries: true}
+	_, backend := startTestDaemon(t, spec)
+
+	net := backend.Created[0].Network
+	if !net.AllowRegistries {
+		t.Fatal("Network.AllowRegistries did not reach the backend")
+	}
+	if len(net.RegistryHosts) == 0 {
+		t.Fatal("Network.RegistryHosts is empty — the backend would have to invent the registry list")
+	}
+	// The provision phase adds the toolchain's own hosts on top; the run
+	// phase must not inherit them.
+	provision, err := net.EgressFor(sandbox.PhaseProvision)
+	if err != nil {
+		t.Fatal(err)
+	}
+	run, err := net.EgressFor(sandbox.PhaseRun)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !provision.Allow("archive.ubuntu.com") {
+		t.Error("provision phase cannot reach the apt mirror it provisions from")
+	}
+	if run.Allow("archive.ubuntu.com") {
+		t.Error("run phase inherited a provisioning host — user code must not get the toolchain's egress")
+	}
+	if !run.Allow("pypi.org") {
+		t.Error("an approved registries session cannot reach pypi in the run phase")
+	}
+	if run.Allow("www.google.com") {
+		t.Error("registry egress must not mean open egress")
+	}
+}
+
+// The inverse: without the registry grant, the run phase is confined to the
+// session allowlist even though the same spec provisioned a runtime.
+func TestWithoutRegistryGrantRunPhaseIsAllowlistOnly(t *testing.T) {
+	spec := Spec{Name: "noreghosts", Runtime: "python3", RepoDir: t.TempDir(), AllowHosts: []string{"api.anthropic.com"}}
+	_, backend := startTestDaemon(t, spec)
+
+	run, err := backend.Created[0].Network.EgressFor(sandbox.PhaseRun)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !run.Allow("api.anthropic.com") {
+		t.Error("run phase lost the approved allowlist")
+	}
+	for _, denied := range []string{"pypi.org", "archive.ubuntu.com", "www.google.com"} {
+		if run.Allow(denied) {
+			t.Errorf("run phase reached %q without a registry grant", denied)
+		}
 	}
 }
 
@@ -379,8 +635,8 @@ func TestRuntimeProvisioning(t *testing.T) {
 		t.Fatalf("Execs = %d, want 1 provisioning step", len(backend.Execs))
 	}
 	setup := backend.Execs[0]
-	if !strings.Contains(setup.Shell, "astral.sh/uv") || !setup.AllowRegistries {
-		t.Errorf("provisioning exec = %+v, want the uv installer with AllowRegistries", setup)
+	if !strings.Contains(setup.Shell, "astral.sh/uv") || setup.Phase != sandbox.PhaseProvision {
+		t.Errorf("provisioning exec = %+v, want the uv installer in the provision phase", setup)
 	}
 	// The runtime's env rides ExpandEnv for every later command.
 	if got := backend.Created[0].ExpandEnv["UV_PROJECT_ENVIRONMENT"]; got != "$HOME/.runanywhere/venv" {
@@ -392,8 +648,8 @@ func TestRuntimeProvisioning(t *testing.T) {
 	if _, err := Exec(context.Background(), root, "rt", "echo hi", &bytes.Buffer{}, &bytes.Buffer{}); err != nil {
 		t.Fatal(err)
 	}
-	if got := backend.Execs[len(backend.Execs)-1]; got.AllowRegistries {
-		t.Errorf("user exec ran with AllowRegistries — provisioning must not widen the session policy")
+	if got := backend.Execs[len(backend.Execs)-1]; got.Phase != sandbox.PhaseRun {
+		t.Errorf("user exec ran in the %s phase — provisioning must not widen the session policy", got.Phase)
 	}
 }
 
@@ -407,8 +663,8 @@ func TestPackagesInstallAtBoot(t *testing.T) {
 		t.Fatalf("Execs = %d, want 1 install step", len(backend.Execs))
 	}
 	install := backend.Execs[0]
-	if !strings.Contains(install.Shell, "pip3 install") || !strings.Contains(install.Shell, "'requests'") || !install.AllowRegistries {
-		t.Errorf("install exec = %+v, want pip3 with AllowRegistries", install)
+	if !strings.Contains(install.Shell, "pip3 install") || !strings.Contains(install.Shell, "'requests'") || install.Phase != sandbox.PhaseProvision {
+		t.Errorf("install exec = %+v, want pip3 in the provision phase", install)
 	}
 
 	// Later user execs still run under the session policy (no registries
@@ -416,8 +672,8 @@ func TestPackagesInstallAtBoot(t *testing.T) {
 	if _, err := Exec(context.Background(), root, "pkgs", "echo hi", &bytes.Buffer{}, &bytes.Buffer{}); err != nil {
 		t.Fatal(err)
 	}
-	if got := backend.Execs[len(backend.Execs)-1]; got.AllowRegistries {
-		t.Error("user exec ran with AllowRegistries after a boot-time package install")
+	if got := backend.Execs[len(backend.Execs)-1]; got.Phase != sandbox.PhaseRun {
+		t.Error("user exec left the run phase after a boot-time package install")
 	}
 }
 

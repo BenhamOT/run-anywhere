@@ -13,8 +13,11 @@ on the exact sequence of sandbox operations performed:
   tests verify env injection, data mounts, and network policy exactly as
   a real backend would receive them.
 - `Execs []sandbox.Command` — every command executed, in order, with its
-  `AllowRegistries` flag — this is how the "registries during install
-  only" invariant is asserted.
+  `Phase` — this is how "provisioning never widens the session policy" is
+  asserted: toolchain and boot-install steps must be `PhaseProvision`,
+  and every later user command `PhaseRun`. Pair it with `Created[i].Network`
+  and `EgressFor(phase)` to assert the allowlist each phase actually runs
+  under, without a VM.
 - `Closed int` — teardown count.
 - `ExecResults map[string]int` — maps a command's shell string to the
   exit code the fake should return; unlisted commands exit 0. Used to

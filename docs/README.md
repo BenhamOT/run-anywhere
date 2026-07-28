@@ -17,6 +17,8 @@ What sessions are built from:
 | --- | --- |
 | [fetch](fetch.md) | GitHub URL → local repo dir (tarball, no git) |
 | [toolchain](toolchain.md) | Runtime provisioning (python3, node, go, rust, ruby, bash, python+uv) and package-manager installs |
+| [capability](capability.md) | Named agent capabilities (email-gmail, llm-anthropic): scoped egress + secrets an agent-in-a-box is granted |
+| [egress](egress.md) | The egress policy language (hostname patterns, matching, merging) and the registry/provisioning host tables |
 | [secrets](secrets.md) | Per-app secret storage in the OS keychain |
 | [sandbox](sandbox.md) | The isolation-backend interface every platform implements |
 | [sandbox/vz](sandbox-vz.md) | The macOS backend: a Linux VM on Virtualization.framework |
@@ -24,3 +26,10 @@ What sessions are built from:
 
 `cmd/runanywhere` wires these together; it holds only CLI concerns
 (argument parsing, prompts, exit codes).
+
+## Direction
+
+[pivot-foundations.md](pivot-foundations.md) — the roadmap for
+capability-scoped agent environments ("Docker Desktop for agents"): the deeper
+work (per-API egress scoping, persistence, scope enforcement, a control-plane
+surface) beyond the shipped `internal/capability` slice.

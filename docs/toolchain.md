@@ -12,7 +12,7 @@ without knowing how the guest provisions it.
   aliases (`python` → `python3`, `js`/`javascript` → `node`, `golang` →
   `go`, `sh` → `bash`, `uv` → `python+uv`, `""` → `none`).
 - `Runtime` — `Name` (canonical), `Setup` (idempotent bootstrap
-  commands, run once with install-phase/registry egress before any user
+  commands, run once in the provision phase (registry + provisioning egress) before any user
   command), `Env` (`$`-expanded in the guest, applied to every command —
   keeps toolchain state on the guest's own disk, off the virtio-fs
   mount), `FileExt` + `RunFile(path)` (the one-shot snippet shape
@@ -32,7 +32,7 @@ without knowing how the guest provisions it.
 | `none` | — | — | the default |
 | `python3` | none needed | pip (`--user`, bootstrapped via apt on first install) | the Ubuntu 24.04 guest ships python3.12, so zero-grant (no-egress) sessions can still run Python |
 | `python+uv` | uv installer | pip | plus `UV_PROJECT_ENVIRONMENT=$HOME/.runanywhere/venv` for project work via `uv sync` |
-| `node` | apt nodejs/npm | npm (`-g` into `$HOME/.runanywhere/npm` via `NPM_CONFIG_PREFIX`; `NODE_PATH`/`PATH` make installs usable) | needs install-phase egress at provisioning time |
+| `node` | apt nodejs/npm | npm (`-g` into `$HOME/.runanywhere/npm` via `NPM_CONFIG_PREFIX`; `NODE_PATH`/`PATH` make installs usable) | needs provision-phase egress at provisioning time |
 | `bash` | none needed | — | ships with the base image; zero-grant shell |
 | `go` | apt golang-go | — (`go get` is per-module; use exec in a registries session) | `GOPATH`/`GOCACHE` on the guest disk |
 | `rust` | apt rustc | — | one-shot shape compiles to a tmpdir and runs |

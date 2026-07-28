@@ -30,7 +30,8 @@ any digest that doesn't match the policy it was given — or, absent a
 digest, any policy that isn't zero-grant. A model cannot skip the human:
 inventing a digest fails closed, and the only approval-free start is a
 spec granting nothing (no repo dir, no network, no registries, no
-packages, no secrets, no forwarded ports — `Spec.ZeroGrant()`).
+packages, no secrets, no capabilities, no forwarded ports —
+`Spec.ZeroGrant()`).
 
 Dependencies follow the same contract: the `packages` field of
 `preflight`/`sandbox_start` is how a model proposes packages — they
@@ -40,6 +41,13 @@ covers mid-session installs and only works when the approved policy
 already allows registries. `repo_dir` accepts a github.com URL as well
 as a local path; URLs are fetched (tarball, no git — `internal/fetch`)
 into the local source cache and the spec records the resolved dir.
+
+The `capabilities` field grants an agent running *inside* the box a named
+bundle of scoped egress + secrets (`internal/capability`, e.g.
+`email-gmail`, `llm-anthropic`) — each rides the summary and the digest
+like any other grant. This is the "agent in a box" surface: RunAnywhere
+confines the box; the operator's own agent code does the reasoning inside
+it (`examples/email-agent`).
 
 ## execute_code
 

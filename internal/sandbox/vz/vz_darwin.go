@@ -200,9 +200,12 @@ func (i *instance) waitMounts(ctx context.Context, mounts []seedMount) error {
 }
 
 func (i *instance) Exec(ctx context.Context, cmd sandbox.Command) (int, error) {
-	// The transition from install phase (registry access) to run phase
-	// locks egress down to the approved allowlist.
-	if !cmd.AllowRegistries && !i.firewalled {
+	// The first user command locks egress down to the approved run-phase
+	// allowlist, for the rest of the instance's life. Keying this on the
+	// phase rather than on a registry flag is what makes it fire in every
+	// session: a registries-approved session used to skip the lockdown
+	// entirely and run with no firewall at all.
+	if cmd.Phase == sandbox.PhaseRun && !i.firewalled {
 		if err := i.applyFirewall(ctx); err != nil {
 			return -1, err
 		}
@@ -213,7 +216,14 @@ func (i *instance) Exec(ctx context.Context, cmd sandbox.Command) (int, error) {
 }
 
 func (i *instance) applyFirewall(ctx context.Context) error {
-	script := renderFirewallScript(i.spec.Network.AllowHosts)
+	policy, err := i.spec.Network.EgressFor(sandbox.PhaseRun)
+	if err != nil {
+		return fmt.Errorf("applying network policy: %w", err)
+	}
+	script, err := renderFirewallScript(policy)
+	if err != nil {
+		return err
+	}
 	// nft -f replaces the ruleset atomically, so the apply is idempotent
 	// and safe to retry — which matters because VZ guests occasionally
 	// kill a process with a spurious SIGILL (observed in the wild here;

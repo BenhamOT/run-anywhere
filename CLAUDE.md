@@ -20,8 +20,8 @@ A session is a **fixed, human-approved policy** (`session.Spec`) plus one VM hel
 
 - **repo dir** — a local checkout (or a fetched GitHub URL) mounted read-write at `/app`; absent, a private scratch workspace that dies with the session
 - **runtime** — a toolchain provisioned at boot (`python3`, `python+uv`, `node`, `go`, `rust`, `ruby`, `bash`); grants no capability, so it is not part of the approval digest
-- **packages** — dependencies the agent proposes; installed at boot by the runtime's package manager (pip, npm, gem) with install-phase egress. Agent-chosen code entering the guest IS a grant: the list rides the approval summary and the digest
-- **network** — egress allowlist (deny-by-default), and/or `--registries`, which today turns the egress firewall OFF for the whole session (all egress, not just registries — see the known gap in the status section)
+- **packages** — dependencies the agent proposes; installed at boot by the runtime's package manager (pip, npm, gem) with provision-phase egress. Agent-chosen code entering the guest IS a grant: the list rides the approval summary and the digest
+- **network** — egress allowlist (deny-by-default), and/or `--registries`, which grants the runtime's package registries (pypi/npmjs/rubygems — `internal/egress/registry`) for the whole session. Both the flag and its expansion ride the summary and the digest, and the deny-by-default firewall stays on either way
 - **secrets** — names only; values resolved from the OS keychain / environment, injected as env vars, never on disk or argv
 - **ports** — guest ports forwarded to localhost
 - plus operational knobs (idle timeout, max-age lifetime cap) that grant nothing
@@ -33,12 +33,12 @@ Approval has two forms, same facts: the interactive TTY prompt on `sandbox start
 This is the headline feature, not a footnote. A user who wanted convenience alone has cheaper options; the reason to reach for RunAnywhere is that it will run code you have not read.
 
 - Untrusted code + agent-proposed specs = treat every repo and every agent request as potentially adversarial toward the human's machine and toward the approval flow.
-- Strict, legible sandbox policy: no host filesystem access except the approved repo dir; runtime network deny-by-default except the approved allowlist. Install egress is approved explicitly — boot-time package installs, or session-wide via `--registries` (which today opens ALL egress for the session, not just registries; see the known gap).
+- Strict, legible sandbox policy: no host filesystem access except the approved repo dir; runtime network deny-by-default except the approved allowlist. Install egress is approved explicitly — boot-time package installs, or session-wide via `--registries`, which expands to that runtime's registry hosts rather than switching the firewall off. Note the remaining hole: the provision phase itself is not yet firewalled (see the known gap).
 - **Pre-flight approval screen** before anything runs — a human-readable summary ("This session wants: your repo mounted at /app, packages requests and numpy via pip, network access to api.anthropic.com, your ANTHROPIC_API_KEY") with a digest that start refuses to boot without.
 - Secrets live in the OS keychain (`runanywhere secret set` stores them there, reading the value from stdin so it never touches argv), injected as env vars at launch, scoped per-app.
 - Agent-supplied package names pass a strict character-set validator and are quoted into RunAnywhere-authored install commands — no flag smuggling, no shell syntax.
 
-## Build order and current status (updated 2026-07-23)
+## Build order and current status (updated 2026-07-27)
 
 The project is a working end-to-end agent sandbox on macOS. The per-package docs in `docs/` are the detailed source of truth — keep them current alongside this summary (the README deliberately carries no status section).
 
@@ -68,12 +68,47 @@ The project is a working end-to-end agent sandbox on macOS. The per-package docs
    logs every request/tool call (stderr by default, `--log-file` for a
    durable audit trail). `sandbox preflight`/`start` and the MCP
    `repo_dir` argument accept a github.com URL directly.
-4. ⬜ The Linux backend (fastest to iterate on; CI-friendly) — and its secret
+4. ✅ Capability-scoped agent environments — thin vertical slice
+   (2026-07-27): the first step of the "Docker Desktop for agents" pivot,
+   toward isolated boxes an agent runs *inside* (not just code sent in).
+   `internal/capability` maps a named capability (`email-gmail`,
+   `llm-anthropic`) to a scoped egress allowlist + the secret names its
+   connector reads; `Spec.Capabilities` folds that expansion into the
+   enforced policy via `EffectiveHosts`/`EffectiveSecretNames`, and rides the
+   approval summary + digest like any grant (a capability makes a spec
+   non-zero-grant). Surfaced on the CLI (`--capability`) and MCP
+   (`capabilities`). `examples/email-agent` is the bring-your-own-agent
+   proof: an agent that drafts (never sends) Gmail replies, running inside
+   the box, confined to the Gmail + Anthropic APIs. RunAnywhere stays
+   keyless/LLM-free — the box is scoped here; the agent reasons inside it.
+   Foundations (persistence + re-attach, scope enforcement, a control-plane
+   surface) are planned, not built.
+5. ✅ Real egress scoping — `--registries` no longer means all egress
+   (2026-07-27): `internal/egress` is the policy language (canonical
+   hostname parsing, exact + single-label-wildcard patterns, `Policy` with
+   `Allow`/`Hosts`/`Merge`), and `internal/egress/registry` is the host
+   table behind the registry grant (pip → pypi.org + files.pythonhosted.org,
+   npm, gem) plus the toolchain's own provisioning hosts. `sandbox.Command`
+   swapped `AllowRegistries` for a `Phase` (`PhaseProvision`/`PhaseRun`),
+   and `NetworkPolicy.EgressFor(phase)` is the single place the
+   phase→allowlist mapping lives, so a backend cannot disagree with the
+   approval screen. The vz lockdown now keys on `PhaseRun` rather than the
+   registry flag, which is what makes it fire in **every** session —
+   previously a registries-approved session ran with no firewall at all.
+   `Spec.Validate` canonicalises the allowlist (and, since the review pass,
+   capability names via `capability.Canonical`) in place so re-spelling a
+   grant is not a policy change; wildcards parse but are refused by both
+   `Validate` and the vz renderer, because a resolve-and-pin firewall
+   cannot enforce one and an unenforced line on the approval screen is
+   worse than a failed start. `selftest` gained a second VM proving a
+   registries session reaches pypi.org and is blocked from google.com.
+   `docs/egress.md` documents both new packages.
+6. ⬜ The Linux backend (fastest to iterate on; CI-friendly) — and its secret
    store (`internal/secrets` currently has a darwin keychain impl + stub).
    Worth more than its position suggests: the wedge user's agent is often
    running on Linux or in CI, so this is the platform that serves the
    primary user, not just the easy one.
-5. ⬜ Windows backend; then prebuilt per-stack base images, memory/disk
+7. ⬜ Windows backend; then prebuilt per-stack base images, memory/disk
    caps, save/restore, real signing/notarization, Wasm tier exploration.
 
 **Removed (2026-07-23): the `runanywhere.md` manifest and the
@@ -88,13 +123,31 @@ packages); the approval contract (digest, no-skip) carried over unchanged.
 Build-failure recovery likewise lives with the external assistant debugging
 through sessions — there is no LLM call anywhere in RunAnywhere.
 
-Known gaps within the done steps: install/registry egress is unrestricted —
-there is no registry allowlist, so a session approved with `--registries` runs
-with the egress firewall off for ALL of its user commands, not just the install
-phase (the approval screen and `--registries` help now say this plainly rather
-than implying "registries only"). Firewall IPs are also pinned at apply time
-(CDN rotation mid-run gets blocked). See the README for debugging notes on the
-vz backend.
+Known gaps within the done steps:
+
+- **The provision phase is not firewalled at all.** `EgressFor(PhaseProvision)`
+  and `NetworkPolicy.ProvisionHosts` compute the right scoped allowlist, but
+  nothing applies it: the vz backend only applies a ruleset when it sees the
+  first `PhaseRun` command (`vz_darwin.go`'s `Exec`), so toolchain setup and
+  boot-time package installs run with unrestricted egress. A spec declaring
+  only `{runtime: python3, packages: [requests]}` renders "Network none — all
+  egress denied" while `pip install requests` executes that package's
+  arbitrary setup code with the whole internet reachable. `selftest` currently
+  *asserts* this ("provision-phase egress to google.com should work"). This is
+  the last place the approval screen promises containment the backend does not
+  enforce, which is exactly the bar the security-posture section sets. The fix
+  is to apply `EgressFor(PhaseProvision)` up front and re-apply the run policy
+  at the transition — `nft -f` already replaces the ruleset atomically and
+  `applyFirewall` is idempotent by design, and `registry.Provision()` already
+  carries the apt mirrors the nftables bootstrap needs.
+- Firewall IPs are pinned at apply time (CDN rotation mid-run gets blocked),
+  IPv4-only, and DNS to the gateway stays open as a covert channel.
+- Wildcard patterns parse in `internal/egress` but are refused by both
+  `Spec.Validate` and the vz renderer, because a resolve-and-pin firewall
+  cannot enforce one. They become usable when enforcement moves to a
+  name-aware guard (see `docs/pivot-foundations.md` B1).
+
+See the README for debugging notes on the vz backend.
 
 ### Positioning risks to keep in view
 
@@ -145,6 +198,15 @@ CLI; `mcpcmd.go` serves the same surface over MCP; `secretcmd.go` is the
    stop).
 3. `internal/toolchain` — runtime requests → deterministic setup commands
    + env, and package lists → validated package-manager install commands.
+   `internal/capability` — named capabilities (`email-gmail`) → the scoped
+   egress hosts + secret names they grant; the Spec folds the expansion into
+   `EffectiveHosts`/`EffectiveSecretNames`, which is what actually reaches the
+   firewall and secret injection. `internal/egress` — the policy language
+   (hostname canonicalisation, pattern matching, `Policy.Merge`), with no I/O
+   and no notion of where enforcement happens, so the allowlist a human
+   approved, the digest that pins it, and the per-connection check can never
+   disagree; `internal/egress/registry` — the host tables behind the registry
+   grant and behind toolchain provisioning.
 4. `internal/secrets` — per-app keychain storage; sessions resolve values
    via `session.ResolveSecrets` (keychain, then environment — never a
    prompt) and hand them to the daemon through its process environment.
@@ -165,18 +227,27 @@ APFS copy-on-write clones (clonefile_darwin.go), cloud-init NoCloud seed ISO
 for user + virtio-fs mounts (cloudinit.go), guest IP discovered from the
 macOS DHCP lease table by MAC (leases.go), exec and port forwarding over SSH
 (sshutil.go). firewall.go generates the deny-by-default nftables script the
-backend applies inside the guest when execution transitions from install to
-run. Files are split with `//go:build darwin` plus stubs (vz_stub.go,
+backend applies inside the guest on the first `PhaseRun` command, from
+`NetworkPolicy.EgressFor(PhaseRun)`; it refuses wildcard patterns rather than
+silently dropping them, since it pins resolved addresses. Files are split with
+`//go:build darwin` plus stubs (vz_stub.go,
 clonefile_other.go) so the package compiles on every platform.
 
 ### Invariants to preserve when changing things
 
 - `sandbox.Spec` is derived entirely from the human-approved session spec;
   backends must never widen it.
-- `AllowRegistries` is set on toolchain-provisioning and package-install
-  commands, and on user commands only when the approved spec allows
-  registries — the session daemon owns that decision, and no exec or
-  install can widen the policy after approval.
+- `Command.Phase` — not a per-command grant — selects which of the approved
+  `NetworkPolicy`'s host sets a command runs under. The session daemon sets
+  `PhaseProvision` on toolchain and boot-install steps and `PhaseRun` on
+  everything an agent asks for (including mid-session installs, which need no
+  extra reach: a registries-approved session already has the registry hosts in
+  its run-phase allowlist). Backends must derive rules from
+  `NetworkPolicy.EgressFor(phase)` rather than reading the fields directly —
+  that is the single place the phase→hosts mapping lives, and what keeps
+  "backends never widen the spec" mechanically true. The vz lockdown is
+  one-way: once `PhaseRun` has latched it, nothing lifts it for the life of
+  the instance.
 - Packages are a grant: agent-proposed package lists must stay in the
   approval summary and the digest, and the only agent input that reaches
   an install command line is a package name that passed
@@ -185,6 +256,34 @@ clonefile_other.go) so the package compiles on every platform.
   `pip install requests` cannot be started as `npm install requests` (a
   different package) under the same digest — the runtime is otherwise
   excluded from the digest.
+- Capabilities are a grant: a named capability (`internal/capability`)
+  expands into egress hosts + secret names, and that expansion is the ONLY
+  path it reaches enforcement — via `Spec.EffectiveHosts` /
+  `EffectiveSecretNames`, never a capability-specific backend hole. It must
+  stay in `ZeroGrant` (so `execute_code` can never acquire one), in the
+  approval summary, and in the digest (by name AND by expansion, so editing
+  what a capability grants forces re-approval). Adding a grant type means
+  touching all of Spec/Validate/ZeroGrant/Digest/Render + both input
+  surfaces (CLI `specFlags`, MCP `specArgs`) in lockstep — plus the two
+  places that *describe* the grant set in prose and drift silently because
+  no test reads them: `sandboxUsage` in `cmd/runanywhere/sandboxcmd.go`
+  (its zero-grant sentence and policy-flag list) and the
+  `run-untrusted-repo` skill. Capabilities shipped without either, so the
+  skill told agents a `--capability` session was zero-grant and needed no
+  approval; the usage text still described the pre-scoping `--registries`.
+  A grant an agent never learns about is a grant it will not put in front
+  of a human.
+- The digest is a function of the *grants*, never of their spelling. Any
+  grant expressed as a name gets canonicalised in `Validate` **in place**
+  (so Render and the preflight flag list show what the digest covers) AND
+  again inside `Digest` (so a spec built in code — a test, a future caller
+  — cannot produce a digest that disagrees with the one a human approved):
+  `egress.NewPolicy(...).Hosts()` for `AllowHosts`, `capability.Canonical`
+  for `Capabilities`. Keep both halves when adding a name-shaped grant —
+  case, order, and repeats must all collapse to one form, or a human gets
+  asked to re-approve a session that changed in no way, which is how
+  digest mismatches stop meaning anything. Canonicalisers must return nil
+  for an empty input, so a spec that never used the field keeps its digest.
 - Secret values exist only in memory and as sandbox env vars: never on
   disk, never in argv, never in the repo dir, never in MCP tool traffic
   (names only).
