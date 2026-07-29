@@ -33,16 +33,20 @@ Usage:
                                     manager (needs a session approved with --registries)
   runanywhere sandbox logs <name> [-n lines]
   runanywhere sandbox list [--json]
-  runanywhere sandbox stop <name>
+  runanywhere sandbox pause <name>  suspend the guest; nothing runs until resume
+  runanywhere sandbox resume <name> bring a paused or stopped environment back
+  runanywhere sandbox stop <name>   stop it (a --persist environment keeps its disk)
+  runanywhere sandbox destroy <name>
+                                    stop it and delete its disk and workspace
 
 The positional argument is optional: a local dir is mounted read-write at
 /app; a GitHub URL is fetched (tarball, no git needed) to a local cache
 dir first — preflight reports the resolved dir, and approval binds to it.
 Without either, the session gets a private scratch workspace at /app. A
 session that asks for nothing — no dir, no network, no registries, no
-packages, no secrets, no capabilities, no forwarded ports — is
-"zero-grant" and starts without the approval step, because there is
-nothing a human could meaningfully approve.
+packages, no secrets, no capabilities, no forwarded ports, and nothing
+kept after it stops — is "zero-grant" and starts without the approval
+step, because there is nothing a human could meaningfully approve.
 
 Policy flags (fixed at start, shown at approval, never widened by an exec):
   --allow host1,host2   egress allowlist for every command (default: deny all)
@@ -60,6 +64,12 @@ Policy flags (fixed at start, shown at approval, never widened by an exec):
                         allowlist plus the secrets its connector reads, e.g.
                         email-gmail or llm-anthropic (repeatable; part of the
                         digest). For an agent that runs inside the box.
+  --persist             keep the environment's disk when it stops, so
+                        "sandbox resume" re-attaches to the same box instead
+                        of booting a fresh one. Everything it installs or
+                        writes stays on your machine until "sandbox destroy",
+                        and the disk is bound to this policy's digest — a
+                        different policy cannot re-attach to it
   --setenv K=V          extra env for every command, $-expanded in the guest
                         (repeatable; never put secret values here)
   --runtime NAME        toolchain provisioned before any command runs
@@ -89,8 +99,14 @@ func cmdSandbox(ctx context.Context, args []string) error {
 		return cmdSandboxLogs(args[1:])
 	case "list":
 		return cmdSandboxList(args[1:])
+	case "pause":
+		return cmdSandboxPause(args[1:])
+	case "resume":
+		return cmdSandboxResume(ctx, args[1:])
 	case "stop":
 		return cmdSandboxStop(ctx, args[1:])
+	case "destroy":
+		return cmdSandboxDestroy(ctx, args[1:])
 	case "help", "-h", "--help":
 		fmt.Print(sandboxUsage)
 		return nil
@@ -142,6 +158,7 @@ func specFlags(fs *flag.FlagSet) func(dir string) (session.Spec, error) {
 	fs.Var(&secretNames, "secret", "secret name to inject from keychain/env (repeatable)")
 	var caps stringList
 	fs.Var(&caps, "capability", "named agent capability to grant, e.g. email-gmail (scoped egress + secrets; repeatable; part of the digest)")
+	persist := fs.Bool("persist", false, "keep the environment's disk when it stops, so `sandbox resume` re-attaches to the same box (part of the digest; removed by `sandbox destroy`)")
 	var setenv stringList
 	fs.Var(&setenv, "setenv", "K=V env for every command, $-expanded in the guest (repeatable)")
 
@@ -163,6 +180,7 @@ func specFlags(fs *flag.FlagSet) func(dir string) (session.Spec, error) {
 			Packages:        pkgs,
 			AllowRegistries: *registries,
 			Capabilities:    caps,
+			Persist:         *persist,
 			ForwardPorts:    forwards,
 			SecretNames:     secretNames,
 			MaxAgeSeconds:   int(maxAge.Seconds()),
@@ -223,6 +241,9 @@ func makeSessionPreflight(spec session.Spec) sessionPreflight {
 	}
 	for _, c := range spec.Capabilities {
 		flags = append(flags, "--capability "+c)
+	}
+	if spec.Persist {
+		flags = append(flags, "--persist")
 	}
 	for _, p := range spec.ForwardPorts {
 		flags = append(flags, fmt.Sprintf("--forward %d", p))
@@ -482,22 +503,106 @@ func cmdSandboxList(args []string) error {
 		return nil
 	}
 	for _, in := range infos {
+		name := in.State.Spec.Name
 		where := in.State.Spec.RepoDir
 		if where == "" {
 			where = "(scratch workspace)"
 		}
-		line := fmt.Sprintf("%-16s %-9s %s", in.State.Spec.Name, in.Live, where)
+		line := fmt.Sprintf("%-16s %-9s %s", name, in.Live, where)
 		if in.Uptime != "" {
 			line += "  up " + in.Uptime
 		}
 		for guest, host := range in.State.Forwards {
 			line += fmt.Sprintf("  %s→%s", guest, host)
 		}
-		if in.Live == "dead" {
-			line += "  (stale — `runanywhere sandbox stop " + in.State.Spec.Name + "` cleans up)"
+		if in.State.Spec.Persist {
+			line += "  persistent"
+			if b := session.DiskBytes(root, name); b > 0 {
+				line += " " + humanBytes(b)
+			}
+		}
+		switch in.Live {
+		case "dead":
+			line += "  (stale — `runanywhere sandbox stop " + name + "` cleans up)"
+		case "stopped", "paused":
+			line += "  (`runanywhere sandbox resume " + name + "` to bring it back)"
 		}
 		fmt.Println(line)
 	}
+	return nil
+}
+
+// humanBytes formats a disk footprint for the list view.
+func humanBytes(n int64) string {
+	const unit = 1024
+	if n < unit {
+		return fmt.Sprintf("%dB", n)
+	}
+	div, exp := int64(unit), 0
+	for n/div >= unit && exp < 3 {
+		div *= unit
+		exp++
+	}
+	return fmt.Sprintf("%.1f%cB", float64(n)/float64(div), "KMGT"[exp])
+}
+
+func cmdSandboxPause(args []string) error {
+	if len(args) != 1 {
+		return fmt.Errorf("usage: runanywhere sandbox pause <name>")
+	}
+	root, err := session.DefaultRoot()
+	if err != nil {
+		return err
+	}
+	if _, err := session.Pause(root, args[0]); err != nil {
+		return err
+	}
+	fmt.Printf("Session %q paused — nothing runs inside until `runanywhere sandbox resume %s`.\n", args[0], args[0])
+	return nil
+}
+
+// cmdSandboxResume brings a session back whichever way it is parked: a
+// paused guest is restarted, a stopped environment boots again and
+// re-attaches to its disk. The policy comes from what the environment
+// already recorded, so no approval flags are accepted (or needed) here.
+func cmdSandboxResume(ctx context.Context, args []string) error {
+	if len(args) != 1 {
+		return fmt.Errorf("usage: runanywhere sandbox resume <name>")
+	}
+	root, err := session.DefaultRoot()
+	if err != nil {
+		return err
+	}
+	st, err := session.Resume(ctx, session.ResumeOptions{
+		Root:     root,
+		Name:     args[0],
+		Store:    secrets.NewStore(),
+		Progress: os.Stderr,
+	})
+	if err != nil {
+		return err
+	}
+	fmt.Printf("\nSession %q is ready.\n", args[0])
+	for guest, host := range st.Forwards {
+		fmt.Printf("  guest port %s → http://%s\n", guest, host)
+	}
+	return nil
+}
+
+// cmdSandboxDestroy is the only thing that deletes a persistent
+// environment: its guest disk, its workspace, and its claim on the name.
+func cmdSandboxDestroy(ctx context.Context, args []string) error {
+	if len(args) != 1 {
+		return fmt.Errorf("usage: runanywhere sandbox destroy <name>")
+	}
+	root, err := session.DefaultRoot()
+	if err != nil {
+		return err
+	}
+	if err := session.Destroy(ctx, root, args[0]); err != nil {
+		return err
+	}
+	fmt.Printf("Environment %q destroyed — its disk and workspace are gone.\n", args[0])
 	return nil
 }
 
@@ -509,8 +614,13 @@ func cmdSandboxStop(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
+	st, loadErr := session.LoadState(root, args[0])
 	if err := session.Stop(ctx, root, args[0]); err != nil {
 		return err
+	}
+	if loadErr == nil && st.Spec.Persist {
+		fmt.Printf("Environment %q stopped; its disk is kept — `runanywhere sandbox resume %s` brings it back, `runanywhere sandbox destroy %s` removes it.\n", args[0], args[0], args[0])
+		return nil
 	}
 	fmt.Printf("Session %q stopped.\n", args[0])
 	return nil

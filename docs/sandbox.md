@@ -13,8 +13,13 @@ narrow is what lets backends slot in without a rewrite.
   - `Exec(ctx, Command) (exitCode, error)` — run a shell command at the
     app workdir, output streamed to the command's writers;
   - `ForwardPort(ctx, guestPort) (hostAddr, error)`;
+  - `Pause(ctx)` / `Resume(ctx)` — suspend and restart the sandbox
+    without tearing it down. Callers must not have a command in flight;
+    resuming a running sandbox is a no-op, so a caller that lost track of
+    the state can always call it.
   - `Close(ctx)` — tear down; mounted data dirs live on the host and
-    survive, everything else is discarded.
+    survive, so does a `StateDir` if the spec named one, and everything
+    else is discarded.
 
 ## Spec — what an app gets
 
@@ -23,7 +28,16 @@ narrow is what lets backends slot in without a rewrite.
 as the working directory), `DataMounts` (the only other writable host
 paths), `Env` (injected at exec time, includes secrets, passed literally,
 never written to disk by the backend), `ExpandEnv` (like Env but
-shell-expanded in the guest — never secrets), and `Network`.
+shell-expanded in the guest — never secrets), `StateDir`, and `Network`.
+
+`StateDir` is how persistence reaches a backend: a caller-owned directory
+where the instance's durable state lives. Non-empty means `Create`
+re-attaches to whatever instance is already there instead of building a
+fresh one, and `Close` leaves the directory behind; empty is the
+ephemeral default. It is a **location, not a grant** — it says where the
+instance lives, never what it may touch, and backends must read no policy
+out of it. The session layer sets it only for an approved `Persist`
+session, and points it at `<session dir>/vm`.
 
 ## NetworkPolicy and Phase — who may reach what, and when
 

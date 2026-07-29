@@ -179,7 +179,89 @@ func cmdSelftest(ctx context.Context) error {
 		return err
 	}
 
-	fmt.Println("Selftest passed: VM booted, repo mounted, exec + network policy verified.")
+	if err := selftestPersistence(ctx, backend); err != nil {
+		return err
+	}
+
+	fmt.Println("Selftest passed: VM booted, repo mounted, exec + network policy + persistence verified.")
+	return nil
+}
+
+// selftestPersistence proves a durable environment: state written to the
+// guest's OWN disk survives a stop and is there again after a re-attach,
+// and the box can be paused and resumed without a reboot.
+//
+// The marker deliberately goes in the guest's home directory rather than
+// /app — /app is a host mount, so writing there would prove nothing about
+// the disk.
+func selftestPersistence(ctx context.Context, backend sandbox.Backend) error {
+	repoDir, err := os.MkdirTemp("", "runanywhere-selftest-persist-repo-")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(repoDir)
+	stateDir, err := os.MkdirTemp("", "runanywhere-selftest-persist-vm-")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(stateDir)
+
+	spec := sandbox.Spec{
+		AppName:  "selftest-persist",
+		RepoDir:  repoDir,
+		StateDir: stateDir,
+	}
+
+	fmt.Println("Persistence: creating a durable environment…")
+	inst, err := backend.Create(ctx, spec)
+	if err != nil {
+		return err
+	}
+	exec := func(inst sandbox.Instance, shell string) (int, error) {
+		return inst.Exec(ctx, sandbox.Command{
+			Shell: shell, Phase: sandbox.PhaseRun,
+			Stdout: os.Stdout, Stderr: os.Stderr,
+		})
+	}
+
+	// Pause and resume before anything else: a suspended guest must come
+	// back with its SSH control channel intact, not need a reboot.
+	if err := inst.Pause(ctx); err != nil {
+		inst.Close(context.WithoutCancel(ctx))
+		return fmt.Errorf("pausing the environment: %w", err)
+	}
+	if err := inst.Resume(ctx); err != nil {
+		inst.Close(context.WithoutCancel(ctx))
+		return fmt.Errorf("resuming the environment: %w", err)
+	}
+	if code, err := exec(inst, "true"); err != nil || code != 0 {
+		inst.Close(context.WithoutCancel(ctx))
+		return fmt.Errorf("exec after pause/resume should work (status %d, err %v)", code, err)
+	}
+	fmt.Println("Persistence: pause + resume kept the guest usable.")
+
+	if code, err := exec(inst, "echo durable > $HOME/marker.txt && sync"); err != nil || code != 0 {
+		inst.Close(context.WithoutCancel(ctx))
+		return fmt.Errorf("writing the marker to the guest disk failed (status %d, err %v)", code, err)
+	}
+	if err := inst.Close(context.WithoutCancel(ctx)); err != nil {
+		return fmt.Errorf("stopping the environment: %w", err)
+	}
+	if _, err := os.Stat(filepath.Join(stateDir, "disk.img")); err != nil {
+		return fmt.Errorf("a persistent instance must keep its disk after Close: %w", err)
+	}
+	fmt.Println("Persistence: environment stopped, disk kept.")
+
+	fmt.Println("Persistence: re-attaching…")
+	again, err := backend.Create(ctx, spec)
+	if err != nil {
+		return fmt.Errorf("re-attaching to the environment: %w", err)
+	}
+	defer again.Close(context.WithoutCancel(ctx))
+	if code, err := exec(again, "grep -qx durable $HOME/marker.txt"); err != nil || code != 0 {
+		return fmt.Errorf("guest-disk state did not survive the stop (status %d, err %v)", code, err)
+	}
+	fmt.Println("Persistence: guest-disk state survived a stop and re-attach.")
 	return nil
 }
 

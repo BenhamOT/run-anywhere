@@ -113,6 +113,12 @@ runanywhere sandbox install work requests
 runanywhere selftest
 ```
 
+## Examples
+
+- [`examples/email-agent`](examples/email-agent) — an agent *in* a box:
+  drafts Gmail replies (never sends), confined by the `email-gmail` and
+  `llm-anthropic` capabilities to those two APIs and nothing else.
+
 ## Development
 
 ```sh

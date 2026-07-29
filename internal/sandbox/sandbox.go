@@ -33,8 +33,16 @@ type Instance interface {
 	// ForwardPort exposes guestPort on the host and returns the host
 	// address (e.g. "127.0.0.1:8000").
 	ForwardPort(ctx context.Context, guestPort int) (string, error)
+	// Pause suspends the sandbox without tearing it down: no guest code
+	// runs until Resume, and everything in memory is kept. Callers must
+	// not have a command in flight.
+	Pause(ctx context.Context) error
+	// Resume restarts a paused sandbox. Resuming a running sandbox is a
+	// no-op, so a caller that lost track of the state can always call it.
+	Resume(ctx context.Context) error
 	// Close tears the sandbox down. Mounted data dirs live on the host
-	// and survive; everything else is discarded.
+	// and survive; so does a StateDir, if the spec named one. Everything
+	// else is discarded.
 	Close(ctx context.Context) error
 }
 
@@ -56,7 +64,17 @@ type Spec struct {
 	// ExpandEnv is injected like Env but values are shell-expanded in
 	// the guest (e.g. "$HOME/.cache"). Never put secrets here.
 	ExpandEnv map[string]string
-	Network   NetworkPolicy
+	// StateDir, when non-empty, is a host directory the caller owns where
+	// the backend keeps this instance's durable state — its guest disk and
+	// whatever identity it needs to be reached again. Create re-attaches an
+	// instance already present there instead of building a fresh one, and
+	// Close leaves the directory in place. Empty is the ephemeral default:
+	// the backend picks its own scratch location and deletes it on Close.
+	//
+	// It is a location, not a grant: it says where the instance lives, never
+	// what it may touch. Backends must not read any policy out of it.
+	StateDir string
+	Network  NetworkPolicy
 }
 
 // Mount maps a host directory into the sandbox.

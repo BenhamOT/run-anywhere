@@ -22,9 +22,12 @@ A session is a **fixed, human-approved policy** (`session.Spec`) plus one VM hel
 - **runtime** — a toolchain provisioned at boot (`python3`, `python+uv`, `node`, `go`, `rust`, `ruby`, `bash`); grants no capability, so it is not part of the approval digest
 - **packages** — dependencies the agent proposes; installed at boot by the runtime's package manager (pip, npm, gem) with provision-phase egress. Agent-chosen code entering the guest IS a grant: the list rides the approval summary and the digest
 - **network** — egress allowlist (deny-by-default), and/or `--registries`, which grants the runtime's package registries (pypi/npmjs/rubygems — `internal/egress/registry`) for the whole session. Both the flag and its expansion ride the summary and the digest, and the deny-by-default firewall stays on either way
+- **persistence** — `--persist` keeps the environment's guest disk when it stops, so `sandbox resume` re-attaches to the same box instead of booting a fresh one. It widens nothing the session can reach, but it leaves a durable VM on the machine that outlives the human's attention, so it is a grant: summary, digest, and non-zero-grant. The disk is bound to that digest — only the approved policy can re-attach; `sandbox destroy` is the only thing that deletes it
 - **secrets** — names only; values resolved from the OS keychain / environment, injected as env vars, never on disk or argv
 - **ports** — guest ports forwarded to localhost
 - plus operational knobs (idle timeout, max-age lifetime cap) that grant nothing
+
+Alongside these are lifecycle verbs that grant nothing: `pause`/`resume` (suspend the guest and bring it back — `resume` also boots a stopped persistent environment, re-using the spec it already recorded), `stop` (removes an ephemeral session, parks a persistent one), and `destroy` (the only thing that deletes a durable environment).
 
 Approval has two forms, same facts: the interactive TTY prompt on `sandbox start`, or the agent path — `sandbox preflight [--json]` emits the summary + a spec digest, a human approves in the agent's conversation, and `start --approved=<digest>` refuses on drift. A **zero-grant** spec (nothing granted at all) starts with no ceremony — that is what makes `execute_code` a single tool call. `confirm` hard-fails on non-TTY stdin; there is no approval-skipping flag. Once running, no exec can widen the policy; mid-session package installs (`sandbox install` / `install_packages`) are permitted only when the approved policy already allows registries.
 
@@ -38,7 +41,7 @@ This is the headline feature, not a footnote. A user who wanted convenience alon
 - Secrets live in the OS keychain (`runanywhere secret set` stores them there, reading the value from stdin so it never touches argv), injected as env vars at launch, scoped per-app.
 - Agent-supplied package names pass a strict character-set validator and are quoted into RunAnywhere-authored install commands — no flag smuggling, no shell syntax.
 
-## Build order and current status (updated 2026-07-27)
+## Build order and current status (updated 2026-07-28)
 
 The project is a working end-to-end agent sandbox on macOS. The per-package docs in `docs/` are the detailed source of truth — keep them current alongside this summary (the README deliberately carries no status section).
 
@@ -81,8 +84,8 @@ The project is a working end-to-end agent sandbox on macOS. The per-package docs
    proof: an agent that drafts (never sends) Gmail replies, running inside
    the box, confined to the Gmail + Anthropic APIs. RunAnywhere stays
    keyless/LLM-free — the box is scoped here; the agent reasons inside it.
-   Foundations (persistence + re-attach, scope enforcement, a control-plane
-   surface) are planned, not built.
+   Remaining foundations (scope enforcement, a control-plane surface) are
+   planned, not built; persistence + re-attach landed as step 6.
 5. ✅ Real egress scoping — `--registries` no longer means all egress
    (2026-07-27): `internal/egress` is the policy language (canonical
    hostname parsing, exact + single-label-wildcard patterns, `Policy` with
@@ -103,12 +106,34 @@ The project is a working end-to-end agent sandbox on macOS. The per-package docs
    worse than a failed start. `selftest` gained a second VM proving a
    registries session reaches pypi.org and is blocked from google.com.
    `docs/egress.md` documents both new packages.
-6. ⬜ The Linux backend (fastest to iterate on; CI-friendly) — and its secret
+6. ✅ Persistence & long-lived environments — `docs/pivot-foundations.md`
+   B2 (2026-07-28): `--persist` / MCP `persist` makes a session a durable
+   environment whose guest disk survives a stop, so an agent can live in a
+   box for weeks instead of rebuilding it per task. Persistence is a grant
+   (summary, digest, non-zero-grant — so `execute_code` can never acquire
+   one), and **the disk is bound to the digest that created it**:
+   `session.claim` refuses a start whose policy digests differently rather
+   than re-attaching, which is what stops state written under a wide grant
+   reaching a session approved under a narrow one. The seam gained
+   `Spec.StateDir` (persistence as a caller-owned *location*, never a
+   policy: set → `Create` re-attaches, `Close` keeps) plus
+   `Instance.Pause`/`Resume`. Lifecycle: stop parks (`StatusStopped`, disk
+   kept), `Resume` unpauses or re-boots with the recorded spec (no new
+   approval — nothing can widen), `Destroy` is the only delete, and
+   `State.Provisioned` lets a resume skip runtime setup and boot installs.
+   In the vz backend a persistent instance keeps its cloud-init identity,
+   its MAC (which must persist *with* the hostname — see the docs) and its
+   SSH key beside the disk. `selftest` gained a third VM proving guest-disk
+   state survives a stop and re-attach, and that pause/resume leaves the box
+   usable. Not built: VM-state snapshots — but the probe now in `selftest`
+   reports Apple *does* support save/restore for our config on macOS 15.6 /
+   arm64, so that is an opportunity, not a blocked path.
+7. ⬜ The Linux backend (fastest to iterate on; CI-friendly) — and its secret
    store (`internal/secrets` currently has a darwin keychain impl + stub).
    Worth more than its position suggests: the wedge user's agent is often
    running on Linux or in CI, so this is the platform that serves the
    primary user, not just the easy one.
-7. ⬜ Windows backend; then prebuilt per-stack base images, memory/disk
+8. ⬜ Windows backend; then prebuilt per-stack base images, memory/disk
    caps, save/restore, real signing/notarization, Wasm tier exploration.
 
 **Removed (2026-07-23): the `runanywhere.md` manifest and the
@@ -139,9 +164,15 @@ Known gaps within the done steps:
   is to apply `EgressFor(PhaseProvision)` up front and re-apply the run policy
   at the transition — `nft -f` already replaces the ruleset atomically and
   `applyFirewall` is idempotent by design, and `registry.Provision()` already
-  carries the apt mirrors the nftables bootstrap needs.
+  carries the apt mirrors the nftables bootstrap needs. Persistent
+  environments raised the stakes: nftables rules live in guest memory, so a
+  resume re-enters this window on *every* boot rather than once per
+  environment (it does skip the installs themselves when
+  `State.Provisioned` matches, which narrows but does not close it).
 - Firewall IPs are pinned at apply time (CDN rotation mid-run gets blocked),
-  IPv4-only, and DNS to the gateway stays open as a covert channel.
+  IPv4-only, and DNS to the gateway stays open as a covert channel. Pinning
+  hurts most in a durable box, which is exactly the thing that stays up long
+  enough for an address to rotate out from under it.
 - Wildcard patterns parse in `internal/egress` but are refused by both
   `Spec.Validate` and the vz renderer, because a resolve-and-pin firewall
   cannot enforce one. They become usable when enforcement moves to a
@@ -236,7 +267,26 @@ clonefile_other.go) so the package compiles on every platform.
 ### Invariants to preserve when changing things
 
 - `sandbox.Spec` is derived entirely from the human-approved session spec;
-  backends must never widen it.
+  backends must never widen it. `Spec.StateDir` is the one field that is a
+  *location* rather than a policy — it says where a persistent instance
+  lives, never what it may touch, and a backend must read no grant out of
+  it.
+- Session liveness is the daemon's `flock` on `daemon.lock`
+  (`internal/session/liveness.go`), never the recorded pid. A pid only
+  means anything inside the boot that assigned it, so after a host restart
+  it can belong to an unrelated process — and an environment that wrongly
+  reports itself running refuses to resume and cannot be stopped, which
+  for a persistent box strands the user's data. The kernel drops the lock
+  however the daemon dies and locks never survive a reboot, so pid reuse
+  and restarts are both handled by construction. Keep it that way: a new
+  liveness check must ask the lock, not the pid.
+- Durable guest state is bound to the digest that created it. A persistent
+  environment records its approved digest in `state.json`, and `claim`
+  (launch.go) refuses any start whose spec digests differently — the whole
+  point being that state written under one approved policy must never be
+  handed to a session approved under another. `Persist` is therefore in the
+  digest payload too, so dropping it is a mismatch rather than a silent
+  delete: a durable environment is only ever removed by `sandbox destroy`.
 - `Command.Phase` — not a per-command grant — selects which of the approved
   `NetworkPolicy`'s host sets a command runs under. The session daemon sets
   `PhaseProvision` on toolchain and boot-install steps and `PhaseRun` on
@@ -272,7 +322,11 @@ clonefile_other.go) so the package compiles on every platform.
   skill told agents a `--capability` session was zero-grant and needed no
   approval; the usage text still described the pre-scoping `--registries`.
   A grant an agent never learns about is a grant it will not put in front
-  of a human.
+  of a human. `Persist` followed the same checklist, and added one more
+  place to check: a grant that changes what an *existing* line on the
+  approval screen means (persistence falsifies "removed with the session"
+  and "stops by itself") has to edit those lines too, not just append
+  its own.
 - The digest is a function of the *grants*, never of their spelling. Any
   grant expressed as a name gets canonicalised in `Validate` **in place**
   (so Render and the preflight flag list show what the digest covers) AND
@@ -289,7 +343,10 @@ clonefile_other.go) so the package compiles on every platform.
   (names only).
 - Toolchain state (venvs, caches, npm prefixes) goes on the guest's own
   disk via runtime `Env`, not the shared /app mount — heavy small-file IO
-  over Apple's virtio-fs is slow and flaky.
+  over Apple's virtio-fs is slow and flaky. This is also why a persistent
+  environment carries its toolchain across a resume: the guest disk is
+  what persists, so anything parked on the /app mount instead would be the
+  only thing that didn't.
 - The workspace is always mounted at `/app` in the guest
   (`session.GuestAppDir`, mirrored by the vz backend's constant).
 - Session file ops never reach outside the workspace mount
@@ -298,7 +355,9 @@ clonefile_other.go) so the package compiles on every platform.
   it auto-start with no approval. It must verify this on *every* path: when
   reusing an existing `exec-<runtime>` session it re-checks
   `state.Spec.ZeroGrant()` and refuses a session something else claimed with
-  a grant, not just when booting a fresh one.
+  a grant, not just when booting a fresh one. Keeping every new grant in
+  `ZeroGrant` is what makes this hold automatically — persistence included,
+  so `execute_code` can never end up in a durable box.
 
 Per-package docs live in `docs/` (one markdown file per internal
 package, plus an index); keep them current when a package's surface or

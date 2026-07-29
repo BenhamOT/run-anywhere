@@ -45,6 +45,47 @@ func Ping(root, name string) (*State, error) {
 	return f.State, nil
 }
 
+// Pause suspends the session's guest: nothing inside runs, and nothing is
+// lost. The VM keeps its memory, so `Resume` is far cheaper than a stop
+// and a fresh boot.
+func Pause(root, name string) (*State, error) {
+	return lifecycleOp(root, name, "pause")
+}
+
+// unpause restarts a paused guest through the running daemon. Resume is
+// the exported entry point — it also covers the stopped case, which needs
+// a whole new daemon.
+func unpause(root, name string) (*State, error) {
+	return lifecycleOp(root, name, "resume")
+}
+
+// lifecycleOp sends a one-shot control request and returns the session
+// state the daemon reports back.
+func lifecycleOp(root, name, op string) (*State, error) {
+	conn, err := dial(root, name)
+	if err != nil {
+		return nil, err
+	}
+	defer conn.Close()
+	// Pausing and resuming wait behind any exec in flight, so this is
+	// bounded by that command, not by the operation itself.
+	conn.SetDeadline(time.Now().Add(2 * time.Minute))
+	if err := json.NewEncoder(conn).Encode(request{Op: op}); err != nil {
+		return nil, err
+	}
+	var f frame
+	if err := json.NewDecoder(conn).Decode(&f); err != nil {
+		return nil, err
+	}
+	if f.Error != "" {
+		return nil, fmt.Errorf("session %s: %s", name, f.Error)
+	}
+	if !f.OK || f.State == nil {
+		return nil, fmt.Errorf("session %s: bad %s reply", name, op)
+	}
+	return f.State, nil
+}
+
 // Exec runs one shell command in the session, streaming output to stdout
 // and stderr, and returns the command's exit code. The session's approved
 // policy applies; nothing about an Exec can widen it.
@@ -158,28 +199,42 @@ func ListFiles(root, name, path string) ([]FileEntry, error) {
 }
 
 // Stop asks a running daemon to shut down and waits for it to finish
-// tearing the VM down (its state dir disappears). Stale sessions — dead
-// daemon, leftover dir — are cleaned up directly.
+// tearing the VM down. An ephemeral session is gone afterwards — its
+// state dir disappears. A persistent environment is parked instead: the
+// daemon records it as stopped and leaves its disk for `Resume`. Stale
+// sessions — dead daemon, leftover dir — are cleaned up directly.
 func Stop(ctx context.Context, root, name string) error {
 	st, err := LoadState(root, name)
 	if errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("no session named %q", name)
 	}
 
-	alive := err == nil && st.Alive()
+	alive := err == nil && st.Alive(root)
 	if alive {
 		conn, dialErr := dial(root, name)
-		if dialErr == nil {
-			conn.SetDeadline(time.Now().Add(10 * time.Second))
-			json.NewEncoder(conn).Encode(request{Op: "stop"})
-			var f frame
-			json.NewDecoder(conn).Decode(&f)
-			conn.Close()
+		if dialErr != nil {
+			// The daemon is running but not answering — wedged before it
+			// served its socket, or still booting. Waiting two minutes for
+			// a stop request nobody received just hides that, so say what
+			// is true and what the operator can do about it.
+			return fmt.Errorf("session %q has a daemon (pid %d) that is not answering on %s — if it is still booting, retry in a moment; otherwise `kill %d`, then run this again (a persistent environment's disk is untouched either way)",
+				name, st.PID, SocketPath(root, name), st.PID)
 		}
-		// Wait for the daemon to remove its dir (VM teardown included).
+		conn.SetDeadline(time.Now().Add(10 * time.Second))
+		json.NewEncoder(conn).Encode(request{Op: "stop"})
+		var f frame
+		json.NewDecoder(conn).Decode(&f)
+		conn.Close()
+
+		// Wait for the daemon to finish: the dir disappears for an
+		// ephemeral session, and for a persistent one the recorded status
+		// turns to stopped once the VM is down.
 		deadline := time.Now().Add(2 * time.Minute)
 		for time.Now().Before(deadline) {
 			if _, err := os.Stat(Dir(root, name)); errors.Is(err, os.ErrNotExist) {
+				return nil
+			}
+			if cur, err := LoadState(root, name); err == nil && cur.Status == StatusStopped {
 				return nil
 			}
 			select {
@@ -191,7 +246,19 @@ func Stop(ctx context.Context, root, name string) error {
 		return fmt.Errorf("session %s did not stop in time; its state dir remains at %s", name, Dir(root, name))
 	}
 
-	// Dead daemon: nothing to talk to, just clean up the claim.
+	// Dead daemon and no durable state: just clean up the claim. A
+	// persistent environment's dir is the environment — leave it for
+	// Resume, and let Destroy be the only thing that deletes it.
+	if err == nil && st.Spec.Persist {
+		if st.Status != StatusStopped {
+			st.Status = StatusStopped
+			st.PID = 0
+			st.Forwards = nil
+			st.Stopped = time.Now()
+			return SaveState(root, st)
+		}
+		return nil
+	}
 	return Remove(root, name)
 }
 

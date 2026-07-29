@@ -19,7 +19,10 @@ parts (daemon, lifecycle, policy) live there, protocol-agnostic.
 | `sandbox_list_files` | `session.ListFiles` — one directory, non-recursive |
 | `sandbox_logs` | `session.Logs` |
 | `sandbox_list` | `session.List` |
-| `sandbox_stop` | `session.Stop` |
+| `sandbox_pause` | `session.Pause` — suspend the guest, nothing lost |
+| `sandbox_resume` | `session.Resume` — unpause, or boot a stopped `persist` environment and re-attach its disk |
+| `sandbox_stop` | `session.Stop` — removes an ephemeral session, parks a `persist` one |
+| `sandbox_destroy` | `session.Destroy` — the only thing that deletes a durable environment |
 | `execute_code` | the composed interpreter shape (below) |
 
 The approval contract is identical to the CLI's and enforced
@@ -30,8 +33,16 @@ any digest that doesn't match the policy it was given — or, absent a
 digest, any policy that isn't zero-grant. A model cannot skip the human:
 inventing a digest fails closed, and the only approval-free start is a
 spec granting nothing (no repo dir, no network, no registries, no
-packages, no secrets, no capabilities, no forwarded ports —
-`Spec.ZeroGrant()`).
+packages, no secrets, no capabilities, no forwarded ports, and nothing
+kept after it stops — `Spec.ZeroGrant()`).
+
+`sandbox_resume` is the one lifecycle tool that takes no policy
+arguments, and it needs no digest: it re-uses the spec the environment
+already recorded, so there is nothing new for a human to approve. The
+gate it does keep is on `sandbox_start` — a durable environment's disk is
+bound to the digest that created it, so starting the same name under a
+different policy is refused with an error naming `sandbox_resume` and
+`sandbox_destroy` rather than silently re-attaching.
 
 Dependencies follow the same contract: the `packages` field of
 `preflight`/`sandbox_start` is how a model proposes packages — they
@@ -47,7 +58,11 @@ bundle of scoped egress + secrets (`internal/capability`, e.g.
 `email-gmail`, `llm-anthropic`) — each rides the summary and the digest
 like any other grant. This is the "agent in a box" surface: RunAnywhere
 confines the box; the operator's own agent code does the reasoning inside
-it (`examples/email-agent`).
+it (`examples/email-agent`). `persist` is what makes such a box durable:
+the environment keeps its disk across stops so an agent lives in it for
+weeks rather than rebuilding it per task. It is a grant too — a VM left
+on the operator's machine — so it rides the summary and the digest, and
+keeps `execute_code` out of durable environments by construction.
 
 ## execute_code
 

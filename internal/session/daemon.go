@@ -26,7 +26,7 @@ import (
 // strictly to the workspace mount (the dir at /app) and answer with a
 // single Done frame carrying Data or Files.
 type request struct {
-	Op    string `json:"op"` // "ping", "exec", "install", "stop", "write_file", "read_file", "list_files"
+	Op    string `json:"op"` // "ping", "exec", "install", "pause", "resume", "stop", "write_file", "read_file", "list_files"
 	Shell string `json:"shell,omitempty"`
 	// Packages is the package list for the install op.
 	Packages []string `json:"packages,omitempty"`
@@ -79,6 +79,15 @@ func RunDaemon(ctx context.Context, root, name string, backend sandbox.Backend) 
 	}
 	spec := st.Spec
 
+	// Claim the session's liveness lock first and hold it for the life of
+	// this process: it is what every other command reads to decide whether
+	// this daemon exists, and the kernel releases it however we die.
+	lock, err := holdLock(root, name)
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
+
 	fail := func(err error) error {
 		st.Status = StatusFailed
 		st.Error = err.Error()
@@ -125,53 +134,74 @@ func RunDaemon(ctx context.Context, root, name string, backend sandbox.Backend) 
 	if err := backend.Available(ctx); err != nil {
 		return fail(err)
 	}
+	// A persistent environment's guest disk lives in the session dir and
+	// outlives this process; an ephemeral session gets no state dir, so
+	// the backend discards everything on Close as before.
+	stateDir := ""
+	if spec.Persist {
+		stateDir = VMDir(root, name)
+	}
 	fmt.Printf("[session %s] booting sandbox (%s)…\n", name, backend.Name())
-	inst, err := backend.Create(ctx, spec.sandboxSpec(secretValues, appDir))
+	inst, err := backend.Create(ctx, spec.sandboxSpec(secretValues, appDir, stateDir))
 	if err != nil {
 		return fail(fmt.Errorf("creating sandbox: %w", err))
 	}
 	defer inst.Close(context.WithoutCancel(ctx))
 
-	// Provision the runtime before any user command. These are fixed,
-	// RunAnywhere-authored commands and run under install-phase egress —
-	// the session's own policy (including a zero-grant deny-all) applies
-	// to everything after.
-	for _, step := range rt.Setup {
-		fmt.Printf("[session %s] provisioning runtime %s: $ %s\n", name, rt.Name, step)
-		code, err := inst.Exec(ctx, sandbox.Command{
-			Shell:  step,
-			Phase:  sandbox.PhaseProvision,
-			Stdout: os.Stdout,
-			Stderr: os.Stderr,
-		})
-		if err != nil {
-			return fail(fmt.Errorf("provisioning runtime %s: %w", rt.Name, err))
+	// Provision the runtime and the approved packages before any user
+	// command. These are fixed, RunAnywhere-authored commands and run
+	// under install-phase egress — the session's own policy (including a
+	// zero-grant deny-all) applies to everything after.
+	//
+	// A resumed environment already carries both on its disk, so it skips
+	// straight past: that is what makes resume cheap, and it keeps a
+	// long-lived box from re-entering provision-phase egress on every
+	// boot.
+	if st.Provisioned.Matches(rt.Name, spec.Packages) {
+		fmt.Printf("[session %s] runtime %s and approved packages already on this disk\n", name, rt.Name)
+	} else {
+		for _, step := range rt.Setup {
+			fmt.Printf("[session %s] provisioning runtime %s: $ %s\n", name, rt.Name, step)
+			code, err := inst.Exec(ctx, sandbox.Command{
+				Shell:  step,
+				Phase:  sandbox.PhaseProvision,
+				Stdout: os.Stdout,
+				Stderr: os.Stderr,
+			})
+			if err != nil {
+				return fail(fmt.Errorf("provisioning runtime %s: %w", rt.Name, err))
+			}
+			if code != 0 {
+				return fail(fmt.Errorf("provisioning runtime %s: %q exited with status %d", rt.Name, step, code))
+			}
 		}
-		if code != 0 {
-			return fail(fmt.Errorf("provisioning runtime %s: %q exited with status %d", rt.Name, step, code))
-		}
-	}
 
-	// Install approved packages the same way: a fixed command built by
-	// the toolchain layer from the digest-covered package list, run with
-	// install-phase egress before the session's own policy takes over.
-	if len(spec.Packages) > 0 {
-		installCmd, err := rt.InstallCommand(spec.Packages)
-		if err != nil {
-			return fail(err)
+		if len(spec.Packages) > 0 {
+			installCmd, err := rt.InstallCommand(spec.Packages)
+			if err != nil {
+				return fail(err)
+			}
+			fmt.Printf("[session %s] installing packages: $ %s\n", name, installCmd)
+			code, err := inst.Exec(ctx, sandbox.Command{
+				Shell:  installCmd,
+				Phase:  sandbox.PhaseProvision,
+				Stdout: os.Stdout,
+				Stderr: os.Stderr,
+			})
+			if err != nil {
+				return fail(fmt.Errorf("installing packages: %w", err))
+			}
+			if code != 0 {
+				return fail(fmt.Errorf("installing packages exited with status %d", code))
+			}
 		}
-		fmt.Printf("[session %s] installing packages: $ %s\n", name, installCmd)
-		code, err := inst.Exec(ctx, sandbox.Command{
-			Shell:  installCmd,
-			Phase:  sandbox.PhaseProvision,
-			Stdout: os.Stdout,
-			Stderr: os.Stderr,
-		})
-		if err != nil {
-			return fail(fmt.Errorf("installing packages: %w", err))
-		}
-		if code != 0 {
-			return fail(fmt.Errorf("installing packages exited with status %d", code))
+		// Only durable disks remember: an ephemeral session's disk never
+		// lives long enough for the question to come up again.
+		if spec.Persist {
+			st.Provisioned = &Provisioned{Runtime: rt.Name, Packages: spec.Packages}
+			if err := SaveState(root, st); err != nil {
+				return fail(err)
+			}
 		}
 	}
 
@@ -194,6 +224,7 @@ func RunDaemon(ctx context.Context, root, name string, backend sandbox.Backend) 
 	defer ln.Close()
 
 	st.Status = StatusReady
+	st.Stopped = time.Time{}
 	if err := SaveState(root, st); err != nil {
 		return fail(err)
 	}
@@ -263,21 +294,61 @@ type daemon struct {
 	ctx      context.Context
 	root     string
 	inst     sandbox.Instance
-	state    *State
-	appDir   string     // host dir mounted at /app: repo dir or scratch workspace
+	appDir   string     // host dir mounted at /app: repo dir or workspace
 	execMu   sync.Mutex // one exec at a time; keeps output and firewall transitions ordered
+	stateMu  sync.Mutex // guards state, which pause/resume mutate while clients read it
+	state    *State
+	paused   bool
 	activity chan struct{}
 	stopOnce sync.Once
 	stop     chan struct{}
 }
 
-// shutdown closes the listener and removes the whole session dir: the VM
-// teardown happens via the deferred inst.Close in RunDaemon. A cleanly
-// stopped session leaves nothing behind.
+// setStatus records a lifecycle change in state.json, which is what
+// `sandbox list` and a client's Ping read.
+func (d *daemon) setStatus(status string) {
+	d.stateMu.Lock()
+	defer d.stateMu.Unlock()
+	d.state.Status = status
+	if err := SaveState(d.root, d.state); err != nil {
+		fmt.Printf("[session %s] recording status %s: %v\n", d.state.Spec.Name, status, err)
+	}
+}
+
+// snapshot copies the state for a reply frame, so an encode never races a
+// concurrent status change.
+func (d *daemon) snapshot() *State {
+	d.stateMu.Lock()
+	defer d.stateMu.Unlock()
+	st := *d.state
+	return &st
+}
+
+// shutdown closes the listener and tears the VM down (the deferred
+// inst.Close in RunDaemon does it again; Close is idempotent). An
+// ephemeral session then removes its whole state dir — a cleanly stopped
+// session leaves nothing behind. A persistent environment keeps its dir:
+// the guest disk, the workspace and the approved spec are the environment,
+// and `sandbox resume` re-attaches to them.
 func (d *daemon) shutdown(ln net.Listener) {
 	ln.Close()
 	d.inst.Close(context.WithoutCancel(d.ctx))
-	Remove(d.root, d.state.Spec.Name)
+	name := d.state.Spec.Name
+	if !d.state.Spec.Persist {
+		Remove(d.root, name)
+		return
+	}
+	os.Remove(SocketPath(d.root, name))
+	d.stateMu.Lock()
+	defer d.stateMu.Unlock()
+	d.state.Status = StatusStopped
+	d.state.PID = 0
+	d.state.Forwards = nil
+	d.state.Stopped = time.Now()
+	if err := SaveState(d.root, d.state); err != nil {
+		fmt.Printf("[session %s] recording stopped state: %v\n", name, err)
+	}
+	fmt.Printf("[session %s] parked — disk kept in %s\n", name, VMDir(d.root, name))
 }
 
 func (d *daemon) touch() {
@@ -309,10 +380,14 @@ func (d *daemon) handle(conn net.Conn) {
 
 	switch req.Op {
 	case "ping":
-		enc.Encode(frame{OK: true, State: d.state, Done: true})
+		enc.Encode(frame{OK: true, State: d.snapshot(), Done: true})
 	case "stop":
 		enc.Encode(frame{OK: true, Done: true})
 		d.stopOnce.Do(func() { close(d.stop) })
+	case "pause":
+		d.pause(enc)
+	case "resume":
+		d.resume(enc)
 	case "exec":
 		d.execOne(conn, enc, req.Shell)
 	case "install":
@@ -326,6 +401,42 @@ func (d *daemon) handle(conn net.Conn) {
 	default:
 		enc.Encode(frame{Done: true, Error: fmt.Sprintf("unknown op %q", req.Op)})
 	}
+}
+
+// pause suspends the guest. It takes execMu so a command already in
+// flight finishes first: freezing the guest under a running exec would
+// hang the client holding it with no way to tell why.
+func (d *daemon) pause(enc *lockedEncoder) {
+	d.execMu.Lock()
+	defer d.execMu.Unlock()
+	if !d.paused {
+		if err := d.inst.Pause(d.ctx); err != nil {
+			enc.Encode(frame{Done: true, Error: err.Error()})
+			return
+		}
+		d.paused = true
+		d.setStatus(StatusPaused)
+		fmt.Printf("[session %s] paused\n", d.state.Spec.Name)
+	}
+	enc.Encode(frame{OK: true, State: d.snapshot(), Done: true})
+}
+
+// resume restarts a paused guest, and is a no-op on a running one — a
+// client that has lost track of the state can always call it.
+func (d *daemon) resume(enc *lockedEncoder) {
+	d.execMu.Lock()
+	defer d.execMu.Unlock()
+	if d.paused {
+		if err := d.inst.Resume(d.ctx); err != nil {
+			enc.Encode(frame{Done: true, Error: err.Error()})
+			return
+		}
+		d.paused = false
+		d.setStatus(StatusReady)
+		fmt.Printf("[session %s] resumed\n", d.state.Spec.Name)
+	}
+	d.touch()
+	enc.Encode(frame{OK: true, State: d.snapshot(), Done: true})
 }
 
 // execOne runs one command under the session policy, streaming output
@@ -384,6 +495,14 @@ func (d *daemon) stream(conn net.Conn, enc *lockedEncoder, shell string, phase s
 	d.execMu.Lock()
 	defer d.execMu.Unlock()
 	defer d.touch() // long execs shouldn't count as idle time
+
+	// A paused guest runs nothing; say so instead of blocking on a VM
+	// whose vCPUs are stopped.
+	if d.paused {
+		enc.Encode(frame{Done: true, Exit: -1, Error: fmt.Sprintf(
+			"session %q is paused — run `sandbox resume %s` first", d.state.Spec.Name, d.state.Spec.Name)})
+		return
+	}
 
 	fmt.Printf("\n$ %s\n", shell)
 	code, err := d.inst.Exec(execCtx, sandbox.Command{

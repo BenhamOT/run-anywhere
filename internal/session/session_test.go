@@ -72,6 +72,9 @@ func TestZeroGrant(t *testing.T) {
 		{Name: "g", SecretNames: []string{"KEY"}},
 		{Name: "g", Capabilities: []string{"email-gmail"}},
 		{Name: "g", ForwardPorts: []int{8000}},
+		// Persistence leaves a durable VM on the machine, which is what
+		// keeps execute_code (zero-grant only) from ever acquiring one.
+		{Name: "g", Persist: true},
 	}
 	for _, s := range granting {
 		if s.ZeroGrant() {
@@ -161,6 +164,15 @@ func TestSpecDigest(t *testing.T) {
 	twoCaps.Capabilities = []string{"email-gmail", "llm-anthropic"}
 	if twoCaps.Digest() == withCap.Digest() {
 		t.Error("digest ignored an added capability")
+	}
+
+	// Persistence rides the digest twice over: it is a grant on its own,
+	// and the digest is what a durable disk is bound to — so a policy that
+	// differs in nothing but persistence must not be able to re-attach.
+	persistent := s
+	persistent.Persist = true
+	if persistent.Digest() == base {
+		t.Error("digest ignored persistence — a durable environment is a grant")
 	}
 }
 
@@ -352,17 +364,24 @@ func startTestDaemon(t *testing.T, spec Spec) (root string, backend *sandboxtest
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { os.RemoveAll(root) })
-	if err := os.MkdirAll(Dir(root, spec.Name), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := SaveState(root, &State{Spec: spec, Created: time.Now(), Status: StatusStarting}); err != nil {
+	backend = startTestDaemonIn(t, root, spec)
+	return root, backend
+}
+
+// startTestDaemonIn boots a daemon in an existing root, which is what
+// lets a test stop an environment and start it again over the same
+// durable state — the launcher's job, minus the detached process the
+// test binary cannot be.
+func startTestDaemonIn(t *testing.T, root string, spec Spec) *sandboxtest.Backend {
+	t.Helper()
+	if _, err := claim(root, spec); err != nil {
 		t.Fatal(err)
 	}
 	// The daemon logs execs via fmt.Printf; create the log file so Logs
 	// has something to read even though output goes to the test's stdout.
 	os.WriteFile(LogPath(root, spec.Name), []byte("boot\n"), 0o600)
 
-	backend = sandboxtest.New()
+	backend := sandboxtest.New()
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() { done <- RunDaemon(ctx, root, spec.Name, backend) }()
@@ -379,7 +398,7 @@ func startTestDaemon(t *testing.T, spec Spec) (root string, backend *sandboxtest
 	deadline := time.Now().Add(5 * time.Second)
 	for {
 		if _, err := Ping(root, spec.Name); err == nil {
-			return root, backend
+			return backend
 		}
 		select {
 		case err := <-done:
@@ -776,3 +795,375 @@ type nullStore struct{}
 
 func (nullStore) Get(app, name string) (string, error) { return "", os.ErrNotExist }
 func (nullStore) Set(app, name, value string) error    { return nil }
+
+// persistentSpec is a durable environment: a runtime and a package so the
+// resume path has provisioning to skip, and no repo dir so the workspace
+// itself is part of what has to survive.
+func persistentSpec(name string) Spec {
+	return Spec{
+		Name:            name,
+		Runtime:         "python3",
+		Packages:        []string{"requests"},
+		AllowRegistries: true,
+		Persist:         true,
+	}
+}
+
+func TestPersistentStopParksEnvironment(t *testing.T) {
+	spec := persistentSpec("box")
+	root, backend := startTestDaemon(t, spec)
+
+	// The backend is handed the environment's own state dir, and nothing
+	// else about the spec changes.
+	if got := backend.Created[0].StateDir; got != VMDir(root, "box") {
+		t.Fatalf("backend StateDir = %q, want %q", got, VMDir(root, "box"))
+	}
+	if backend.Reattached[0] {
+		t.Error("the first boot of a new environment re-attached to something")
+	}
+
+	if err := WriteFile(root, "box", "notes.txt", []byte("work in progress\n")); err != nil {
+		t.Fatal(err)
+	}
+	if err := Stop(context.Background(), root, "box"); err != nil {
+		t.Fatal(err)
+	}
+	if backend.Closed == 0 {
+		t.Error("stop did not close the sandbox instance")
+	}
+
+	// Parked, not gone: the dir, the disk and the workspace all survive,
+	// and the recorded status says so rather than looking like wreckage.
+	st, err := LoadState(root, "box")
+	if err != nil {
+		t.Fatalf("a stopped environment must keep its state file: %v", err)
+	}
+	if st.Status != StatusStopped {
+		t.Errorf("status = %q, want %q", st.Status, StatusStopped)
+	}
+	if st.Digest != spec.Digest() {
+		t.Errorf("state digest = %q, want the approved %q", st.Digest, spec.Digest())
+	}
+	if _, err := os.Stat(filepath.Join(VMDir(root, "box"), "fake-disk")); err != nil {
+		t.Errorf("the guest disk did not survive the stop: %v", err)
+	}
+	if b, err := os.ReadFile(filepath.Join(WorkspaceDir(root, "box"), "notes.txt")); err != nil || string(b) != "work in progress\n" {
+		t.Errorf("workspace did not survive the stop: %q, %v", b, err)
+	}
+
+	infos, err := List(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(infos) != 1 || infos[0].Live != "stopped" {
+		t.Fatalf("List = %+v, want one stopped environment (not dead — it is resumable)", infos)
+	}
+}
+
+func TestResumeReattachesAndSkipsProvisioning(t *testing.T) {
+	spec := persistentSpec("box")
+	root, first := startTestDaemon(t, spec)
+
+	// Provisioning ran on the first boot: the runtime setup plus the
+	// approved package install. Asserted so the "no provisioning on
+	// resume" check below cannot pass vacuously.
+	provisionSteps := 0
+	for _, cmd := range first.Execs {
+		if cmd.Phase == sandbox.PhaseProvision {
+			provisionSteps++
+		}
+	}
+	if provisionSteps == 0 {
+		t.Fatal("the first boot provisioned nothing")
+	}
+	if err := WriteFile(root, "box", "notes.txt", []byte("keep me\n")); err != nil {
+		t.Fatal(err)
+	}
+	if err := Stop(context.Background(), root, "box"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Boot the same environment again — what `sandbox resume` does once
+	// the launcher has spawned the daemon.
+	second := startTestDaemonIn(t, root, spec)
+	if got := second.Created[0].StateDir; got != VMDir(root, "box") {
+		t.Fatalf("resume passed StateDir %q, want %q", got, VMDir(root, "box"))
+	}
+	if !second.Reattached[0] {
+		t.Error("resume built a fresh instance instead of re-attaching to the existing disk")
+	}
+	for _, cmd := range second.Execs {
+		if cmd.Phase == sandbox.PhaseProvision {
+			t.Errorf("resume re-ran provisioning (%q) on a disk that already has it", cmd.Shell)
+		}
+	}
+	if b, err := ReadFile(root, "box", "notes.txt"); err != nil || string(b) != "keep me\n" {
+		t.Errorf("workspace contents did not survive the resume: %q, %v", b, err)
+	}
+
+	// A package added to the policy is a different disk state, so
+	// provisioning has to run again.
+	widened := spec
+	widened.Packages = []string{"requests", "httpx"}
+	st, err := LoadState(root, "box")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Provisioned.Matches("python3", widened.Packages) {
+		t.Error("an added package should not count as already provisioned")
+	}
+}
+
+func TestPersistentEnvironmentIsBoundToItsDigest(t *testing.T) {
+	spec := persistentSpec("box")
+	root, _ := startTestDaemon(t, spec)
+	if err := Stop(context.Background(), root, "box"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Same name, wider policy: the disk holds state written under the
+	// approved one, so this must be refused rather than re-attached.
+	widened := spec
+	widened.AllowHosts = []string{"evil.example"}
+	_, err := claim(root, widened)
+	if err == nil {
+		t.Fatal("a changed policy was allowed to re-attach to an existing environment")
+	}
+	for _, want := range []string{"different policy", "sandbox destroy"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error %q does not tell the agent what to do (missing %q)", err, want)
+		}
+	}
+
+	// Dropping persistence is a policy change too — it must not silently
+	// delete the environment.
+	ephemeral := spec
+	ephemeral.Persist = false
+	if _, err := claim(root, ephemeral); err == nil {
+		t.Error("a non-persistent spec took over a persistent environment's name")
+	}
+	if _, err := os.Stat(filepath.Join(VMDir(root, "box"), "fake-disk")); err != nil {
+		t.Errorf("a refused start destroyed the environment's disk: %v", err)
+	}
+
+	// The original policy still resumes, and keeps what the disk knows.
+	st, err := claim(root, spec)
+	if err != nil {
+		t.Fatalf("the approved policy could not resume its own environment: %v", err)
+	}
+	if st.Provisioned == nil {
+		t.Error("resume forgot what the disk already has provisioned")
+	}
+}
+
+func TestDestroyRemovesEnvironment(t *testing.T) {
+	spec := persistentSpec("box")
+	root, backend := startTestDaemon(t, spec)
+
+	// Destroy while running: it stops the VM first, then removes
+	// everything durable.
+	if err := Destroy(context.Background(), root, "box"); err != nil {
+		t.Fatal(err)
+	}
+	if backend.Closed == 0 {
+		t.Error("destroy did not close the sandbox instance")
+	}
+	if _, err := os.Stat(Dir(root, "box")); !os.IsNotExist(err) {
+		t.Error("destroy left the environment behind")
+	}
+	if err := Destroy(context.Background(), root, "box"); err == nil {
+		t.Error("destroying a session that does not exist should say so")
+	}
+}
+
+func TestPauseStopsExecAndResumeRestartsIt(t *testing.T) {
+	spec := Spec{Name: "pausable", Runtime: "python3"}
+	root, backend := startTestDaemon(t, spec)
+
+	if _, err := Pause(root, "pausable"); err != nil {
+		t.Fatal(err)
+	}
+	if backend.Paused != 1 {
+		t.Errorf("backend.Paused = %d, want 1", backend.Paused)
+	}
+	if st, err := Ping(root, "pausable"); err != nil || st.Status != StatusPaused {
+		t.Errorf("paused session reports status %v (%v), want %q", st, err, StatusPaused)
+	}
+
+	// A paused guest runs nothing; the client is told why instead of
+	// hanging on a VM whose vCPUs are stopped.
+	_, err := Exec(context.Background(), root, "pausable", "echo hi", &bytes.Buffer{}, &bytes.Buffer{})
+	if err == nil || !strings.Contains(err.Error(), "paused") {
+		t.Fatalf("exec against a paused session = %v, want a paused error", err)
+	}
+
+	st, err := Resume(context.Background(), ResumeOptions{Root: root, Name: "pausable", Store: nullStore{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if backend.Resumed != 1 {
+		t.Errorf("backend.Resumed = %d, want 1", backend.Resumed)
+	}
+	if st.Status != StatusReady {
+		t.Errorf("resumed status = %q, want %q", st.Status, StatusReady)
+	}
+	if code, err := Exec(context.Background(), root, "pausable", "echo hi", &bytes.Buffer{}, &bytes.Buffer{}); err != nil || code != 0 {
+		t.Errorf("exec after resume = %d, %v", code, err)
+	}
+
+	// Pause is idempotent, and so is resume — a client that lost track of
+	// the state can always call either.
+	if _, err := Pause(root, "pausable"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Pause(root, "pausable"); err != nil {
+		t.Fatal(err)
+	}
+	if backend.Paused != 2 {
+		t.Errorf("backend.Paused = %d, want 2 — a second pause should be a no-op", backend.Paused)
+	}
+}
+
+func TestResumeNeedsAPersistentEnvironment(t *testing.T) {
+	spec := Spec{Name: "ephemeral", Runtime: "python3"}
+	root, _ := startTestDaemon(t, spec)
+	if err := Stop(context.Background(), root, "ephemeral"); err != nil {
+		t.Fatal(err)
+	}
+	_, err := Resume(context.Background(), ResumeOptions{Root: root, Name: "ephemeral", Store: nullStore{}})
+	if err == nil || !strings.Contains(err.Error(), "no session named") {
+		t.Fatalf("resuming a stopped ephemeral session = %v, want a clear 'no session' error", err)
+	}
+}
+
+// tempRoot is a session root short enough for the unix socket path limit
+// (104 bytes on darwin), which t.TempDir() is not.
+func tempRoot(t *testing.T) string {
+	t.Helper()
+	root, err := os.MkdirTemp("", "ra-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(root) })
+	return root
+}
+
+// A recorded pid is assigned in whatever boot the daemon started in, so
+// after the host restarts it can belong to an unrelated process. Trusting
+// it reports a dead environment as running, which then refuses to resume
+// and cannot be stopped — the one failure mode a durable box cannot
+// afford, since its dir is the user's data rather than a stale claim.
+func TestAliveIgnoresAReusedPID(t *testing.T) {
+	root := tempRoot(t)
+	spec := persistentSpec("box")
+	if err := os.MkdirAll(VMDir(root, "box"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(VMDir(root, "box"), "fake-disk"), []byte("guest disk\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// os.Getpid() stands in for the reused pid: alive, owned by this user,
+	// and definitely not a session daemon. No daemon.lock is held.
+	if err := SaveState(root, &State{Spec: spec, Status: StatusReady, PID: os.Getpid(), Digest: spec.Digest()}); err != nil {
+		t.Fatal(err)
+	}
+	st, err := LoadState(root, "box")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Alive(root) {
+		t.Fatal("a session whose pid was reused after a restart reported itself alive")
+	}
+	if infos, err := List(root); err != nil || len(infos) != 1 || infos[0].Live != "dead" {
+		t.Fatalf("List = %+v (%v), want the environment reported dead", infos, err)
+	}
+
+	// And it must be recoverable: stop parks it promptly rather than
+	// waiting out a daemon that does not exist, and keeps the disk.
+	started := time.Now()
+	if err := Stop(context.Background(), root, "box"); err != nil {
+		t.Fatal(err)
+	}
+	if waited := time.Since(started); waited > 30*time.Second {
+		t.Errorf("Stop waited %s on a daemon that does not exist", waited)
+	}
+	if got, err := LoadState(root, "box"); err != nil || got.Status != StatusStopped {
+		t.Errorf("state after stop = %+v (%v), want status %q", got, err, StatusStopped)
+	}
+	if _, err := os.Stat(filepath.Join(VMDir(root, "box"), "fake-disk")); err != nil {
+		t.Errorf("recovering a restarted environment destroyed its disk: %v", err)
+	}
+	// Which means resume can now bring it back.
+	if _, err := claim(root, spec); err != nil {
+		t.Errorf("environment could not be resumed after the restart: %v", err)
+	}
+}
+
+func TestAliveTracksTheDaemonLockNotThePID(t *testing.T) {
+	spec := Spec{Name: "held", Runtime: "python3"}
+	root, _ := startTestDaemon(t, spec)
+	st, err := LoadState(root, "held")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !st.Alive(root) {
+		t.Fatal("a running daemon reported itself dead")
+	}
+	// The lock is the authority, not the pid: liveness must survive the
+	// pid being wrong in the other direction too.
+	st.PID = 0
+	if !st.Alive(root) {
+		t.Error("liveness came from the pid rather than the daemon's lock")
+	}
+}
+
+// A daemon that holds its lock but never served its socket (wedged, or
+// still booting) used to make Stop wait two minutes for a request nobody
+// received. It should say so instead.
+func TestStopDoesNotWaitOnAnUnreachableDaemon(t *testing.T) {
+	root := tempRoot(t)
+	spec := persistentSpec("wedged")
+	if err := os.MkdirAll(Dir(root, "wedged"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := SaveState(root, &State{Spec: spec, Status: StatusStarting, PID: os.Getpid(), Digest: spec.Digest()}); err != nil {
+		t.Fatal(err)
+	}
+	lock, err := holdLock(root, "wedged")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Close()
+
+	started := time.Now()
+	err = Stop(context.Background(), root, "wedged")
+	if waited := time.Since(started); waited > 30*time.Second {
+		t.Errorf("Stop waited %s for a daemon that was never listening", waited)
+	}
+	if err == nil {
+		t.Fatal("Stop reported success for a daemon it could not reach")
+	}
+	if !strings.Contains(err.Error(), "not answering") || !strings.Contains(err.Error(), "kill") {
+		t.Errorf("error %q does not tell the operator what to do", err)
+	}
+}
+
+func TestPersistenceOnApprovalScreen(t *testing.T) {
+	spec := persistentSpec("box")
+	out := spec.Render()
+	for _, want := range []string{"Storage", "KEPT", "sandbox destroy box"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("approval summary does not mention %q:\n%s", want, out)
+		}
+	}
+	// The repo-less workspace line must stop calling itself scratch.
+	if strings.Contains(out, "removed with the session") {
+		t.Errorf("approval summary still promises the workspace is removed with the session:\n%s", out)
+	}
+
+	ephemeral := spec
+	ephemeral.Persist = false
+	if strings.Contains(ephemeral.Render(), "Storage") {
+		t.Error("an ephemeral session should not claim durable storage")
+	}
+}

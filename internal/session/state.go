@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"sort"
@@ -15,23 +16,71 @@ import (
 const (
 	StatusStarting = "starting" // daemon spawned, VM booting
 	StatusReady    = "ready"    // socket serving, execs accepted
+	StatusPaused   = "paused"   // daemon alive, guest vCPUs suspended
 	StatusFailed   = "failed"   // daemon exited before becoming ready
+	// StatusStopped is a persistent environment that was shut down
+	// cleanly: no daemon, no VM, but its disk is still here and
+	// `sandbox resume` re-attaches to it. Only Persist sessions reach
+	// this state — an ephemeral one removes its whole dir instead.
+	StatusStopped = "stopped"
 )
 
-// State is what the daemon records about a live session. It contains no
-// secret values, ever — it lives on disk.
+// State is what the daemon records about a session. It contains no secret
+// values, ever — it lives on disk.
 type State struct {
-	Spec    Spec      `json:"spec"`
-	PID     int       `json:"pid,omitempty"`
+	Spec Spec `json:"spec"`
+	PID  int  `json:"pid,omitempty"`
+	// Created is when the session (or environment) was first started;
+	// Booted is when its current VM came up. They differ for a persistent
+	// environment that has been resumed, which is why uptime reads Booted.
 	Created time.Time `json:"created"`
+	Booted  time.Time `json:"booted,omitempty"`
 	Status  string    `json:"status"`
 	Error   string    `json:"error,omitempty"`
 	// Forwards maps guest port ("8000") to the host address serving it.
 	Forwards map[string]string `json:"forwards,omitempty"`
 	Backend  string            `json:"backend,omitempty"`
-	// Workspace is the host path of the scratch dir mounted at /app when
-	// the spec has no repo dir. Removed with the session.
+	// Workspace is the host path of the dir mounted at /app when the spec
+	// has no repo dir. Removed with the session — which for a persistent
+	// environment means "when it is destroyed", not "when it stops".
 	Workspace string `json:"workspace,omitempty"`
+	// Digest is the approved policy digest of a persistent environment,
+	// recorded when it was created. Its guest disk is bound to it: a start
+	// whose spec digests differently is refused rather than allowed to
+	// re-attach, so durable state written under one approved policy is
+	// never handed to a session approved under another.
+	Digest string `json:"digest,omitempty"`
+	// Provisioned records what the guest disk already has installed, so a
+	// resume skips the runtime setup and boot-time package installs
+	// instead of re-running them (and re-entering provision-phase egress)
+	// on every boot. Nil for ephemeral sessions, whose disk never lasts
+	// long enough for the question to arise.
+	Provisioned *Provisioned `json:"provisioned,omitempty"`
+	// Stopped is when a persistent environment was last parked.
+	Stopped time.Time `json:"stopped,omitempty"`
+}
+
+// Provisioned is the toolchain state baked into a persistent environment's
+// disk by an earlier boot.
+type Provisioned struct {
+	Runtime  string   `json:"runtime"`
+	Packages []string `json:"packages,omitempty"`
+}
+
+// Matches reports whether an already-provisioned disk satisfies what a
+// boot asks for. runtime is the resolved toolchain name, not the spec's
+// spelling of it. Anything else — a different runtime, an added package —
+// means provisioning runs again.
+func (p *Provisioned) Matches(runtime string, packages []string) bool {
+	if p == nil || p.Runtime != runtime || len(p.Packages) != len(packages) {
+		return false
+	}
+	for i := range p.Packages {
+		if p.Packages[i] != packages[i] {
+			return false
+		}
+	}
+	return true
 }
 
 // DefaultRoot is where session state dirs live: alongside the rest of
@@ -56,9 +105,17 @@ func SocketPath(root, name string) string { return filepath.Join(Dir(root, name)
 func LogPath(root, name string) string    { return filepath.Join(Dir(root, name), "session.log") }
 func statePath(root, name string) string  { return filepath.Join(Dir(root, name), "state.json") }
 
-// WorkspaceDir is the scratch dir a repo-less session mounts at /app; it
-// lives inside the session dir so a clean stop removes it with the rest.
+// WorkspaceDir is the dir a repo-less session mounts at /app; it lives
+// inside the session dir so a clean stop removes it with the rest (a
+// persistent environment keeps its session dir, so its workspace survives
+// until the environment is destroyed).
 func WorkspaceDir(root, name string) string { return filepath.Join(Dir(root, name), "workspace") }
+
+// VMDir is where a persistent environment's backend state lives — the
+// guest disk and the key that reaches it. It sits inside the session dir
+// so Remove reclaims the environment in one call, and it is handed to the
+// backend as sandbox.Spec.StateDir. Ephemeral sessions never get one.
+func VMDir(root, name string) string { return filepath.Join(Dir(root, name), "vm") }
 
 // LoadState reads a session's state file. os.IsNotExist errors mean no
 // such session.
@@ -89,8 +146,14 @@ func SaveState(root string, st *State) error {
 	return os.Rename(tmp, p)
 }
 
-// Alive reports whether the daemon process recorded in st still exists.
-func (st *State) Alive() bool {
+// Alive reports whether the daemon that owns this session is still
+// running. The authority is the daemon's lock, not its pid — see
+// liveness.go for why a pid alone gives the wrong answer after a restart.
+// The pid probe is only a fallback for when the lock cannot be consulted.
+func (st *State) Alive(root string) bool {
+	if held, known := lockHeld(root, st.Spec.Name); known {
+		return held
+	}
 	if st.PID <= 0 {
 		return false
 	}
@@ -100,8 +163,11 @@ func (st *State) Alive() bool {
 
 // Info is one row of `sandbox list`.
 type Info struct {
-	State  State  `json:"state"`
-	Live   string `json:"live"` // "running", "starting", or "dead"
+	State State `json:"state"`
+	// Live is "running", "starting", "paused", "stopped" (a persistent
+	// environment parked with its disk intact) or "dead" (a stale claim
+	// left by a crashed daemon, which `sandbox stop` cleans up).
+	Live   string `json:"live"`
 	Uptime string `json:"uptime,omitempty"`
 }
 
@@ -128,16 +194,28 @@ func List(root string) ([]Info, error) {
 			continue
 		}
 		info := Info{State: *st, Live: "dead"}
-		if st.Alive() {
+		switch {
+		case st.Alive(root):
 			switch st.Status {
 			case StatusReady:
 				info.Live = "running"
 			case StatusStarting:
 				info.Live = "starting"
+			case StatusPaused:
+				info.Live = "paused"
 			}
+		case st.Status == StatusStopped:
+			// Parked, not wreckage: the daemon is gone on purpose and the
+			// environment's disk is waiting for `sandbox resume`.
+			info.Live = "stopped"
 		}
-		if info.Live == "running" || info.Live == "starting" {
-			info.Uptime = time.Since(st.Created).Round(time.Second).String()
+		switch info.Live {
+		case "running", "starting", "paused":
+			since := st.Booted
+			if since.IsZero() {
+				since = st.Created
+			}
+			info.Uptime = time.Since(since).Round(time.Second).String()
 		}
 		infos = append(infos, info)
 	}
@@ -147,8 +225,31 @@ func List(root string) ([]Info, error) {
 	return infos, nil
 }
 
-// Remove deletes a session's state dir. Callers must ensure the daemon is
-// not alive first.
+// Remove deletes a session's state dir — for a persistent environment,
+// that is the environment itself. Callers must ensure the daemon is not
+// alive first; Destroy is the safe entry point.
 func Remove(root, name string) error {
 	return os.RemoveAll(Dir(root, name))
+}
+
+// DiskBytes reports how much space an environment's durable state is
+// actually taking on the host. It sums allocated blocks rather than
+// apparent size, because the guest disk begins as a copy-on-write clone of
+// the shared base image and only occupies what the guest has written.
+func DiskBytes(root, name string) int64 {
+	var total int64
+	filepath.WalkDir(VMDir(root, name), func(_ string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return nil // unreadable entries just don't count
+		}
+		info, err := d.Info()
+		if err != nil {
+			return nil
+		}
+		if sys, ok := info.Sys().(*syscall.Stat_t); ok {
+			total += int64(sys.Blocks) * 512
+		}
+		return nil
+	})
+	return total
 }

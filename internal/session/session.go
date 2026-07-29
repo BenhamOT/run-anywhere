@@ -79,6 +79,20 @@ type Spec struct {
 	// the approval summary and the digest. A capability grants egress and a
 	// secret, so a spec that names any is never zero-grant.
 	Capabilities []string `json:"capabilities,omitempty"`
+	// Persist keeps the environment's guest disk when the session stops,
+	// so `sandbox resume` re-attaches to the same box instead of booting a
+	// fresh one — what a long-lived agent environment needs, and what an
+	// ephemeral code sandbox must not have. It widens nothing the session
+	// can reach, but it is a grant all the same: everything the session
+	// installs, downloads or writes outlives the human's attention, and a
+	// repo-less session's scratch workspace stops being scratch. So it
+	// rides the approval summary and the digest, and makes a spec
+	// non-zero-grant.
+	//
+	// The disk is bound to the digest that created it: a session whose
+	// policy differs is refused rather than allowed to re-attach, so state
+	// written under one approved policy is never handed to another.
+	Persist bool `json:"persist,omitempty"`
 	// ForwardPorts are guest ports forwarded to localhost once the VM is
 	// up, so a server started by an exec is reachable from the host.
 	ForwardPorts []int `json:"forward_ports,omitempty"`
@@ -168,12 +182,14 @@ func (s *Spec) MaxAge() time.Duration {
 
 // ZeroGrant reports whether this spec asks for nothing a human could
 // meaningfully approve: no egress, no registry access, no packages, no
-// secrets, no host directory, and no forwarded ports — only a scratch
-// workspace RunAnywhere creates and removes itself. Zero-grant sessions
-// may start without the digest ceremony; anything above zero-grant
-// keeps it in full. (Forwarded ports count as a grant: they let
-// sandboxed code serve on the user's localhost. Packages count too:
-// they pull agent-chosen code into the guest over the network.)
+// secrets, no host directory, no forwarded ports, and nothing that
+// outlives the session — only a scratch workspace RunAnywhere creates and
+// removes itself. Zero-grant sessions may start without the digest
+// ceremony; anything above zero-grant keeps it in full. (Forwarded ports
+// count as a grant: they let sandboxed code serve on the user's
+// localhost. Packages count too: they pull agent-chosen code into the
+// guest over the network. So does persistence: it leaves a durable box on
+// the machine that outlives the human's attention.)
 func (s *Spec) ZeroGrant() bool {
 	return s.RepoDir == "" &&
 		len(s.AllowHosts) == 0 &&
@@ -181,7 +197,8 @@ func (s *Spec) ZeroGrant() bool {
 		len(s.Packages) == 0 &&
 		len(s.SecretNames) == 0 &&
 		len(s.Capabilities) == 0 &&
-		len(s.ForwardPorts) == 0
+		len(s.ForwardPorts) == 0 &&
+		!s.Persist
 }
 
 // EffectiveHosts is the full egress allowlist the session actually runs
@@ -254,6 +271,12 @@ func (s *Spec) AppID() string {
 // by its expansion (see RegistryHosts). Once "registries" means a concrete
 // list of hosts rather than "all egress", editing that list changes what was
 // granted, so it has to force re-approval.
+//
+// Persistence rides it too, and does double duty there: the digest is what a
+// durable environment's guest disk is bound to, so re-attaching that disk
+// under any other policy is refused (see launch.go). That is what stops
+// state written under a wide grant from being read back by a session
+// approved under a narrow one.
 func (s *Spec) Digest() string {
 	// Only relevant when packages ride the digest; empty otherwise so a
 	// runtime change on a package-less spec still needs no re-approval.
@@ -292,7 +315,8 @@ func (s *Spec) Digest() string {
 		Capabilities    []string          `json:"capabilities"`
 		CapHosts        []string          `json:"cap_hosts"`
 		CapSecrets      []string          `json:"cap_secrets"`
-	}{s.RepoDir, allowHosts, s.AllowRegistries, s.RegistryHosts(), s.Packages, packageManager, s.ForwardPorts, s.SecretNames, s.SetEnv, capNames, capHosts, capSecrets}
+		Persist         bool              `json:"persist"`
+	}{s.RepoDir, allowHosts, s.AllowRegistries, s.RegistryHosts(), s.Packages, packageManager, s.ForwardPorts, s.SecretNames, s.SetEnv, capNames, capHosts, capSecrets, s.Persist}
 	b, err := json.Marshal(payload)
 	if err != nil {
 		panic(fmt.Sprintf("session digest: %v", err)) // plain data; cannot fail
@@ -310,6 +334,9 @@ func (s *Spec) Render() string {
 	w("")
 	if s.RepoDir != "" {
 		w("  Repo      %s — mounted read-write at /app in the VM", s.RepoDir)
+	} else if s.Persist {
+		w("  Workspace a folder RunAnywhere creates for this environment —")
+		w("            no host directory is shared, and it is kept between runs")
 	} else {
 		w("  Workspace a scratch folder RunAnywhere creates for this session —")
 		w("            no host directory is shared; it is removed with the session")
@@ -390,9 +417,20 @@ func (s *Spec) Render() string {
 			w("%s%s=%s", label, k, s.SetEnv[k])
 		}
 	}
-	if idle := s.Idle(); idle > 0 {
+	// Persistence changes what "stops" means everywhere below, so it is
+	// stated before the timers rather than as a footnote to them.
+	if s.Persist {
+		w("  Storage   this environment's disk is KEPT when it stops — everything")
+		w("            it installs, downloads or writes stays on your machine and")
+		w("            is there again on `sandbox resume %s`.", s.Name)
+		w("            Removed only by `sandbox destroy %s`.", s.Name)
+	}
+	switch idle := s.Idle(); {
+	case idle > 0 && s.Persist:
+		w("  Idle      parks itself after %s without a command, disk kept", idle)
+	case idle > 0:
 		w("  Idle      stops by itself after %s without a command", idle)
-	} else {
+	default:
 		w("  Idle      no timeout — runs until `sandbox stop %s`", s.Name)
 	}
 	if maxAge := s.MaxAge(); maxAge > 0 {
@@ -408,10 +446,12 @@ func (s *Spec) Render() string {
 // sandboxSpec maps the session policy onto the backend seam. secretValues
 // are the resolved values for SecretNames — in memory only. appDir is the
 // host directory to mount at /app: the repo dir, or the session's scratch
-// workspace when the spec has none. The runtime's env rides ExpandEnv
+// workspace when the spec has none. stateDir is where a persistent
+// environment's guest disk lives, and empty for an ephemeral session — the
+// backend reads nothing else out of it. The runtime's env rides ExpandEnv
 // alongside SetEnv (SetEnv wins on a key collision, so a session can
 // still override e.g. a venv location).
-func (s *Spec) sandboxSpec(secretValues map[string]string, appDir string) sandbox.Spec {
+func (s *Spec) sandboxSpec(secretValues map[string]string, appDir, stateDir string) sandbox.Spec {
 	var expand map[string]string
 	rt, _ := toolchain.Lookup(s.Runtime) // validated at start
 	if len(rt.Env) > 0 || len(s.SetEnv) > 0 {
@@ -428,6 +468,7 @@ func (s *Spec) sandboxSpec(secretValues map[string]string, appDir string) sandbo
 		RepoDir:   appDir,
 		Env:       secretValues,
 		ExpandEnv: expand,
+		StateDir:  stateDir,
 		Network: sandbox.NetworkPolicy{
 			AllowHosts:      s.EffectiveHosts(),
 			AllowRegistries: s.AllowRegistries,

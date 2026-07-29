@@ -19,6 +19,13 @@ on the exact sequence of sandbox operations performed:
   and `EgressFor(phase)` to assert the allowlist each phase actually runs
   under, without a VM.
 - `Closed int` — teardown count.
+- `Paused` / `Resumed int` — suspend/restart counts.
+- `Reattached []bool` — whether `Created[i]` found durable state already
+  in its `StateDir`. The fake models persistence for real, in miniature:
+  a spec with a `StateDir` gets a `fake-disk` marker written into it on
+  first create, which later creates detect and `Close` leaves behind —
+  so "a stopped environment keeps its disk and a resume re-attaches to
+  it" is assertable without a VM.
 - `ExecResults map[string]int` — maps a command's shell string to the
   exit code the fake should return; unlisted commands exit 0. Used to
   simulate failing install/run steps.

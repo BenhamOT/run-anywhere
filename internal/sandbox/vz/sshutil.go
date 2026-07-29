@@ -3,9 +3,11 @@ package vz
 import (
 	"context"
 	"crypto/ed25519"
+	"encoding/pem"
 	"fmt"
 	"io"
 	"net"
+	"os"
 	"strings"
 	"time"
 
@@ -14,10 +16,11 @@ import (
 	"runanywhere/internal/sandbox"
 )
 
-// generateSSHKey makes an ephemeral ed25519 keypair for one VM: the signer
-// stays in memory on the host, the authorized_keys line goes into the
-// cloud-init seed. Nothing is persisted (unless debug mode writes the
-// returned private key out), so a stopped VM is unreachable.
+// generateSSHKey makes an ed25519 keypair for one VM: the signer stays in
+// memory on the host, the authorized_keys line goes into the cloud-init
+// seed. For an ephemeral VM nothing is persisted (unless debug mode writes
+// the returned private key out), so a stopped VM is unreachable — see
+// savePrivateKey for the one case that has to keep it.
 func generateSSHKey() (ssh.Signer, string, ed25519.PrivateKey, error) {
 	_, priv, err := ed25519.GenerateKey(nil)
 	if err != nil {
@@ -31,31 +34,45 @@ func generateSSHKey() (ssh.Signer, string, ed25519.PrivateKey, error) {
 	return signer, authorized, priv, nil
 }
 
-// dialSSH keeps trying until sshd inside the guest accepts the connection
-// or ctx expires. First boot includes cloud-init user creation, so early
-// refusals and auth failures are expected and retried.
-func dialSSH(ctx context.Context, addr string, signer ssh.Signer) (*ssh.Client, error) {
-	cfg := &ssh.ClientConfig{
+// savePrivateKey writes a persistent instance's key to disk, 0600.
+//
+// A durable environment's authorized_keys is baked into its guest disk by
+// cloud-init on the boot that created it, and cloud-init will not revisit
+// it (same instance-id, no per-instance re-run) — so the only way to reach
+// the box again after a stop is to keep the matching private key. It lives
+// beside the disk it unlocks, under the user's own cache dir: anyone who
+// can read this file can already read the guest filesystem next to it.
+// Session secret *values* are unaffected and still never touch disk.
+func savePrivateKey(path string, key ed25519.PrivateKey) error {
+	block, err := ssh.MarshalPrivateKey(key, "runanywhere")
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(path, pem.EncodeToMemory(block), 0o600)
+}
+
+// loadSigner reads back a key written by savePrivateKey.
+func loadSigner(path string) (ssh.Signer, error) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	return ssh.ParsePrivateKey(b)
+}
+
+// dialSSHOnce makes a single attempt to reach sshd inside the guest. The
+// caller retries: first boot includes cloud-init user creation, so early
+// refusals and auth failures are expected, and on a re-attach the address
+// itself may still be settling (see vmHandle.dialGuest).
+func dialSSHOnce(addr string, signer ssh.Signer) (*ssh.Client, error) {
+	return ssh.Dial("tcp", addr, &ssh.ClientConfig{
 		User: guestUser,
 		Auth: []ssh.AuthMethod{ssh.PublicKeys(signer)},
-		// The VM is on a host-local NAT subnet and the keypair is
-		// ephemeral per boot; there is no host key to pin yet.
+		// The VM is on a host-local NAT subnet and only our key can log
+		// in; there is no host key to pin yet.
 		HostKeyCallback: ssh.InsecureIgnoreHostKey(),
 		Timeout:         5 * time.Second,
-	}
-	var lastErr error
-	for {
-		select {
-		case <-ctx.Done():
-			return nil, fmt.Errorf("timed out waiting for SSH at %s: %w (last error: %v)", addr, ctx.Err(), lastErr)
-		case <-time.After(2 * time.Second):
-		}
-		client, err := ssh.Dial("tcp", addr, cfg)
-		if err == nil {
-			return client, nil
-		}
-		lastErr = err
-	}
+	})
 }
 
 // buildScript wraps a command for execution in the guest: run

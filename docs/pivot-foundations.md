@@ -34,6 +34,9 @@ makes it production-grade.
   expansion), and the approval summary; its only path to enforcement is
   `EffectiveHosts` / `EffectiveSecretNames`, never a capability-specific
   backend hole.
+- Durable guest state is bound to the digest that created it: only the approved
+  policy can re-attach to an environment's disk, so state never crosses from
+  one approval to another.
 
 Ordered by how much each unblocks the end state — *an email agent that can only
 reach Gmail, safely, for weeks*.
@@ -76,27 +79,67 @@ an IP rotation; a session can install a pip package and still be denied egress
 to any non-registry, non-capability host; `selftest` gains cases for
 rotation-survival and registry-scoping.
 
-## B2. Persistence & long-lived environments
+## B2. Persistence & long-lived environments ✅ *(2026-07-28, minus snapshots)*
 
-**Today.** Sessions are ephemeral by construction: `daemon.shutdown` /
-`inst.Close` delete the instance dir (`disk.img`, `seed.iso`,
-`efistore.nvram`) and the session dir. Only a mounted host repo dir survives;
-`--idle 0` keeps a box alive but a clean stop or crash discards it. There is no
-re-attach path — `Create` always builds fresh.
+**Was.** Sessions were ephemeral by construction: `daemon.shutdown` /
+`inst.Close` deleted the instance dir (`disk.img`, `seed.iso`,
+`efistore.nvram`) and the session dir. Only a mounted host repo dir survived;
+`--idle 0` kept a box alive but a clean stop or crash discarded it. There was no
+re-attach path — `Create` always built fresh.
 
-**Build.**
-- **Non-destructive stop + re-attach:** keep the vz `instanceDir` and session
-  dir on stop; add a resume path so `Create` can re-attach an existing disk
-  instead of cloning a new one.
-- **Pause / resume / snapshot:** the vendored `Code-Hex/vz` already exposes
-  `Pause`/`Resume` and `SaveMachineStateToPath`/`Restore` (arm64) — wire them
-  onto `sandbox.Instance` and the daemon protocol (none exist today). Cheap
-  disk checkpoints are also available via the existing APFS `clonefile`.
-- Revisit `MaxAge` (the "ceiling on agents spinning up VMs freely") —
-  persistence relaxes it, so durable envs must keep it on the approval screen.
+**Built.**
+- **Persistence is a grant.** `Spec.Persist` (`--persist`, MCP `persist`) rides
+  the approval summary and the digest, and makes a spec non-zero-grant — so
+  `execute_code` can never acquire a durable box. The approval screen gained a
+  `Storage` line, and the lines persistence would otherwise falsify (the
+  "removed with the session" workspace, the idle timer) now say what actually
+  happens.
+- **The disk is bound to its approval digest.** `State.Digest` records what an
+  environment was created under and `session.claim` refuses a start whose spec
+  digests differently, naming `sandbox resume` / `sandbox destroy`. This is the
+  invariant that keeps state written under a wide grant from being handed to a
+  session approved under a narrow one; dropping `--persist` is itself a
+  mismatch, so a durable env is never silently reaped.
+- **Non-destructive stop + re-attach.** `sandbox.Spec.StateDir` expresses
+  persistence to a backend as a caller-owned *location*, never a policy: set,
+  `Create` re-attaches to the instance already there and `Close` leaves it
+  behind. The session layer points it at `<session dir>/vm`. Stop parks the
+  environment (`StatusStopped`, disk kept), `Resume` unpauses or re-boots it
+  with the spec it already recorded — no new approval, since nothing can widen
+  — and `Destroy` is the only thing that deletes it. `State.Provisioned` lets a
+  resume skip runtime setup and boot installs entirely.
+- **Pause / resume** on `sandbox.Instance`, the daemon protocol, the CLI and
+  MCP. Both are taken under `execMu` so a command in flight finishes first, and
+  an exec against a paused session gets an actionable error rather than
+  blocking on stopped vCPUs.
+- **`MaxAge` kept and re-read**: persistence does not relax it — the cap still
+  stops the box, it just no longer destroys it, and it stays on the approval
+  screen.
+- Re-attach details worth not re-deriving: the guest's cloud-init identity
+  (hostname, instance-id, mount set) and its SSH private key persist beside the
+  disk, because cloud-init bakes `authorized_keys` and `/etc/fstab` into the
+  disk on first boot and never revisits them. **Hostname and MAC persist
+  together** — a stable hostname with a fresh MAC matches the previous boot's
+  dead lease through `lookupLeaseIP`'s hostname fallback. See
+  [sandbox-vz](sandbox-vz.md).
 
-**Done when.** A named environment can be stopped and re-attached with its guest
-state intact, and paused/resumed without a full reboot.
+**Still open.**
+- **Snapshots** (`SaveMachineStateToPath` / `RestoreMachineStateFromURL`) are
+  not built. A persistent instance logs Apple's own
+  `ValidateSaveRestoreSupport` answer at boot, and the expectation that a
+  virtio-fs share would disqualify us **was wrong**: on macOS 15.6 / arm64 it
+  answers *yes* with `/app` attached. So this is an open opportunity — a paused
+  box could checkpoint to a file and restore without a boot at all — rather
+  than a blocked path. Cheap disk checkpoints via the existing APFS `clonefile`
+  are still available too.
+- Resource caps on a durable box (B4) matter more now that one can sit on the
+  machine for weeks.
+
+**Done when.** ✅ A named environment can be stopped and re-attached with its
+guest state intact, and paused/resumed without a full reboot. `selftest` proves
+both against a real VM: a marker written to the guest's own disk (not the `/app`
+host mount) survives a stop and re-attach, and pause/resume leaves the box
+usable.
 
 ## B3. Capability system maturation
 
@@ -125,15 +168,16 @@ capabilities carry versions that gate re-approval.
 
 ## B4. Control plane — the "Docker Desktop" surface
 
-**Today.** `sandbox list` reports name/liveness/uptime/forwards; there is no
-inspect, pause, or resume, and the capability policy + digest are not stored in
-`state.json` or shown. `sandbox.Spec` / `session.Spec` have no CPU/memory/disk
-fields (hardcoded in `vz_darwin.go`). Addressing is by mutable session name.
+**Today.** `sandbox list` reports name/liveness/uptime/forwards, plus a durable
+environment's footprint; pause/resume/destroy verbs and the approval digest in
+`state.json` landed with B2. There is still no inspect, the capability policy
+is not stored or shown, and `sandbox.Spec` / `session.Spec` have no
+CPU/memory/disk fields (hardcoded in `vz_darwin.go`). Addressing is by mutable
+session name.
 
 **Build.**
-- Richer list/inspect: surface each environment's capability policy + digest
-  (persist the rendered summary in `state.json`); add pause/resume/destroy
-  verbs.
+- Richer list/inspect: surface each environment's capability policy (persist
+  the rendered summary in `state.json` next to the digest B2 already records).
 - Stable environment IDs / labels; a per-environment activity/egress audit view
   (the MCP server already logs every tool call — promote that to a durable
   per-env trail).
@@ -165,7 +209,10 @@ secret storage; a Windows isolation path is validated or explicitly ruled out.
 
 - **B1 is the crux and the hardest piece.** The slice ships on today's weaker
   egress guarantee, so B1 should follow quickly rather than sit at the end — the
-  whole "safe agent in a box" pitch rests on it.
+  whole "safe agent in a box" pitch rests on it. B2 raised the stakes twice
+  over: a durable box lives long enough for a pinned CDN address to rotate out
+  from under it, and every resume re-enters the still-unfirewalled provision
+  phase.
 - **Scope enforcement lags B1.** Until the egress layer can enforce verbs,
   "never sends" is a connector promise; the approval screen must not overclaim.
 - **The isolation primitive is commoditising** (Apple `container`,

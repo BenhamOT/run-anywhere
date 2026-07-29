@@ -30,6 +30,7 @@ type specArgs struct {
 	AllowHosts      []string          `json:"allow_hosts"`
 	AllowRegistries bool              `json:"allow_registries"`
 	Capabilities    []string          `json:"capabilities"`
+	Persist         bool              `json:"persist"`
 	ForwardPorts    []int             `json:"forward_ports"`
 	Secrets         []string          `json:"secrets"`
 	SetEnv          map[string]string `json:"set_env"`
@@ -56,6 +57,7 @@ func (a *specArgs) spec(ctx context.Context) (session.Spec, error) {
 		AllowHosts:      a.AllowHosts,
 		AllowRegistries: a.AllowRegistries,
 		Capabilities:    a.Capabilities,
+		Persist:         a.Persist,
 		ForwardPorts:    a.ForwardPorts,
 		SecretNames:     a.Secrets,
 		SetEnv:          a.SetEnv,
@@ -125,6 +127,10 @@ var specProperties = map[string]any{
 		"items":       map[string]any{"type": "string"},
 		"description": "Named agent capabilities to grant an agent running INSIDE the sandbox — each a scoped egress allowlist plus the secret names its connector reads (e.g. read Gmail and draft replies). Rides the approval summary and digest. Available: " + strings.Join(capability.Names(), ", ") + ".",
 	},
+	"persist": map[string]any{
+		"type":        "boolean",
+		"description": "Keep this environment's disk when it stops, so sandbox_resume re-attaches to the same box — for a long-lived agent environment, not for one-off code. Everything it installs or writes stays on the operator's machine until sandbox_destroy, so it rides the approval summary and digest, and the disk is bound to that digest: the same policy can resume it, a different one cannot.",
+	},
 	"forward_ports": map[string]any{
 		"type":        "array",
 		"items":       map[string]any{"type": "integer"},
@@ -169,7 +175,8 @@ func nameProp() map[string]any {
 	}
 }
 
-// sessionTools wires the six tools to the real session implementation.
+// sessionTools wires the session surface — approval, lifecycle, exec,
+// file transfer — to the real session implementation.
 func sessionTools() []tool {
 	root := func() (string, error) { return session.DefaultRoot() }
 
@@ -380,9 +387,11 @@ func sessionTools() []tool {
 			},
 		},
 		{
-			name:        "sandbox_stop",
-			description: "Stop a session: tear its VM down and remove its state. Also cleans up sessions whose daemon died.",
-			schema:      schema([]string{"name"}, nameProp()),
+			name: "sandbox_stop",
+			description: "Stop a session: tear its VM down and remove its state. Also cleans up sessions whose daemon died. " +
+				"A session started with persist=true is parked instead of removed — its disk is kept for sandbox_resume, " +
+				"and only sandbox_destroy deletes it.",
+			schema: schema([]string{"name"}, nameProp()),
 			call: func(ctx context.Context, args json.RawMessage) (string, error) {
 				var a struct {
 					Name string `json:"name"`
@@ -394,10 +403,87 @@ func sessionTools() []tool {
 				if err != nil {
 					return "", err
 				}
+				st, loadErr := session.LoadState(r, a.Name)
 				if err := session.Stop(ctx, r, a.Name); err != nil {
 					return "", err
 				}
+				if loadErr == nil && st.Spec.Persist {
+					return fmt.Sprintf("Environment %q stopped; its disk is kept. Call sandbox_resume to bring it back, or sandbox_destroy to delete it.", a.Name), nil
+				}
 				return fmt.Sprintf("Session %q stopped.", a.Name), nil
+			},
+		},
+		{
+			name: "sandbox_pause",
+			description: "Suspend a running session's guest: nothing runs inside until sandbox_resume, and nothing is lost. " +
+				"Cheaper to bring back than a stop and a fresh boot. Waits for any command already running to finish.",
+			schema: schema([]string{"name"}, nameProp()),
+			call: func(ctx context.Context, args json.RawMessage) (string, error) {
+				var a struct {
+					Name string `json:"name"`
+				}
+				if err := json.Unmarshal(args, &a); err != nil {
+					return "", err
+				}
+				r, err := root()
+				if err != nil {
+					return "", err
+				}
+				if _, err := session.Pause(r, a.Name); err != nil {
+					return "", err
+				}
+				return fmt.Sprintf("Session %q paused. Call sandbox_resume before the next exec.", a.Name), nil
+			},
+		},
+		{
+			name: "sandbox_resume",
+			description: "Make a parked session usable again: a paused guest is restarted, and a stopped persist=true " +
+				"environment boots and re-attaches to its own disk with everything it had installed. Takes no policy " +
+				"arguments — it re-uses what the human already approved for that environment, so it needs no new digest.",
+			schema: schema([]string{"name"}, nameProp()),
+			call: func(ctx context.Context, args json.RawMessage) (string, error) {
+				var a struct {
+					Name string `json:"name"`
+				}
+				if err := json.Unmarshal(args, &a); err != nil {
+					return "", err
+				}
+				r, err := root()
+				if err != nil {
+					return "", err
+				}
+				var progress bytes.Buffer
+				st, err := session.Resume(ctx, session.ResumeOptions{
+					Root: r, Name: a.Name, Store: secrets.NewStore(), Progress: &progress,
+				})
+				if err != nil {
+					return "", err
+				}
+				out, _ := json.MarshalIndent(st, "", "  ")
+				return fmt.Sprintf("Session %q is ready.\n%s", a.Name, out), nil
+			},
+		},
+		{
+			name: "sandbox_destroy",
+			description: "Delete a persistent environment for good: stop it if it is running, then remove its guest disk, " +
+				"its workspace and its name. Irreversible — everything the environment had installed or written is gone. " +
+				"Use this when the human is done with it, or when a new policy needs the same name.",
+			schema: schema([]string{"name"}, nameProp()),
+			call: func(ctx context.Context, args json.RawMessage) (string, error) {
+				var a struct {
+					Name string `json:"name"`
+				}
+				if err := json.Unmarshal(args, &a); err != nil {
+					return "", err
+				}
+				r, err := root()
+				if err != nil {
+					return "", err
+				}
+				if err := session.Destroy(ctx, r, a.Name); err != nil {
+					return "", err
+				}
+				return fmt.Sprintf("Environment %q destroyed — its disk and workspace are gone.", a.Name), nil
 			},
 		},
 		{

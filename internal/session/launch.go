@@ -2,12 +2,15 @@ package session
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
 	"os/exec"
 	"syscall"
 	"time"
+
+	"runanywhere/internal/secrets"
 )
 
 // StartOptions configures Start. Approval must already have happened —
@@ -41,26 +44,16 @@ func Start(ctx context.Context, opts StartOptions) (*State, error) {
 		opts.Timeout = 15 * time.Minute
 	}
 
-	// Claim the name: an alive daemon owns it; a dead one left a stale
-	// dir we can reap.
-	if st, err := LoadState(opts.Root, spec.Name); err == nil {
-		if st.Alive() {
-			return nil, fmt.Errorf("session %q is already running (pid %d) — pick another name or `sandbox stop %s` first", spec.Name, st.PID, spec.Name)
-		}
-		if err := Remove(opts.Root, spec.Name); err != nil {
-			return nil, err
-		}
-	} else if _, statErr := os.Stat(Dir(opts.Root, spec.Name)); statErr == nil {
-		// Dir exists but state is unreadable: also stale.
-		if err := Remove(opts.Root, spec.Name); err != nil {
-			return nil, err
-		}
-	}
-	if err := os.MkdirAll(Dir(opts.Root, spec.Name), 0o755); err != nil {
+	if _, err := claim(opts.Root, spec); err != nil {
 		return nil, err
 	}
-	if err := SaveState(opts.Root, &State{Spec: spec, Created: time.Now(), Status: StatusStarting}); err != nil {
-		return nil, err
+	// Only wreckage gets cleaned up on a failure path: a persistent
+	// environment's dir holds its disk, and losing that to a boot timeout
+	// would be the one unrecoverable mistake here.
+	discard := func() {
+		if !spec.Persist {
+			Remove(opts.Root, spec.Name)
+		}
 	}
 
 	logFile, err := os.OpenFile(LogPath(opts.Root, spec.Name), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
@@ -85,7 +78,7 @@ func Start(ctx context.Context, opts StartOptions) (*State, error) {
 		cmd.Env = append(cmd.Env, SecretEnvPrefix+k+"="+v)
 	}
 	if err := cmd.Start(); err != nil {
-		Remove(opts.Root, spec.Name)
+		discard()
 		return nil, err
 	}
 	exited := make(chan error, 1)
@@ -128,7 +121,7 @@ func Start(ctx context.Context, opts StartOptions) (*State, error) {
 			return nil, fmt.Errorf("session daemon exited before becoming ready (%v)\n%s", err, logTail(opts.Root, spec.Name))
 		case <-ctx.Done():
 			cmd.Process.Kill()
-			Remove(opts.Root, spec.Name)
+			discard()
 			return nil, ctx.Err()
 		case <-time.After(500 * time.Millisecond):
 		}
@@ -137,6 +130,137 @@ func Start(ctx context.Context, opts StartOptions) (*State, error) {
 			return nil, fmt.Errorf("session %q did not become ready within %s\n%s", spec.Name, opts.Timeout, logTail(opts.Root, spec.Name))
 		}
 	}
+}
+
+// claim takes the session name for spec and writes the starting state the
+// daemon will pick up. An alive daemon owns its name; a dead one left a
+// stale dir we can reap. A persistent environment is neither — its dir IS
+// the environment, so a start re-attaches to it instead, and only if the
+// policy still digests the same.
+func claim(root string, spec Spec) (*State, error) {
+	resuming := false
+	prev, loadErr := LoadState(root, spec.Name)
+	switch {
+	case loadErr == nil && prev.Alive(root):
+		return nil, fmt.Errorf("session %q is already running (pid %d) — pick another name or `sandbox stop %s` first", spec.Name, prev.PID, spec.Name)
+	case loadErr == nil && prev.Spec.Persist:
+		// The disk is bound to the policy that created it. Re-attaching it
+		// under a different one would hand state written under an approved
+		// grant to a session the human never approved for it — so the
+		// answer is a refusal an agent can act on, not a re-approval prompt
+		// asking a human to reason about where the state came from.
+		if prev.Digest == "" || prev.Digest != spec.Digest() {
+			return nil, fmt.Errorf("environment %q already exists and its disk is bound to a different policy (approved %s, this start is %s) — resume it with `sandbox resume %s`, start this policy under another name, or discard the environment with `sandbox destroy %s`",
+				spec.Name, shortDigest(prev.Digest), shortDigest(spec.Digest()), spec.Name, spec.Name)
+		}
+		resuming = true
+	case loadErr == nil:
+		if err := Remove(root, spec.Name); err != nil {
+			return nil, err
+		}
+	default:
+		if _, statErr := os.Stat(Dir(root, spec.Name)); statErr == nil {
+			// Dir exists but state is unreadable: also stale.
+			if err := Remove(root, spec.Name); err != nil {
+				return nil, err
+			}
+		}
+	}
+	if err := os.MkdirAll(Dir(root, spec.Name), 0o755); err != nil {
+		return nil, err
+	}
+	now := time.Now()
+	st := &State{Spec: spec, Created: now, Booted: now, Status: StatusStarting}
+	switch {
+	case resuming:
+		// Carry over what the environment already is. Only the spec is
+		// refreshed, because the knobs the digest deliberately excludes —
+		// idle, max-age — may legitimately differ between runs.
+		st.Created = prev.Created
+		st.Digest = prev.Digest
+		st.Provisioned = prev.Provisioned
+		st.Workspace = prev.Workspace
+	case spec.Persist:
+		st.Digest = spec.Digest()
+	}
+	if err := SaveState(root, st); err != nil {
+		return nil, err
+	}
+	return st, nil
+}
+
+// ResumeOptions configures Resume. There is deliberately no Spec field:
+// the policy comes from what the environment already recorded, so a resume
+// cannot widen what a human approved.
+type ResumeOptions struct {
+	Root string
+	Name string
+	// Store resolves the environment's secrets again — values were never
+	// written to disk, so every boot looks them up afresh.
+	Store    secrets.Store
+	Progress io.Writer
+	Timeout  time.Duration
+}
+
+// Resume makes a parked environment usable again, whichever way it is
+// parked: a paused session has its guest restarted, a stopped one boots
+// and re-attaches to its disk, and a running one is already fine. Callers
+// that lost track of the state can always just call this.
+func Resume(ctx context.Context, opts ResumeOptions) (*State, error) {
+	st, err := LoadState(opts.Root, opts.Name)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, fmt.Errorf("no session named %q", opts.Name)
+	}
+	if err != nil {
+		return nil, err
+	}
+	if st.Alive(opts.Root) {
+		return unpause(opts.Root, opts.Name)
+	}
+	if !st.Spec.Persist {
+		return nil, fmt.Errorf("session %q is not a persistent environment, so it left no disk to resume — start a new session (add --persist to keep the next one)", opts.Name)
+	}
+	secretValues, err := ResolveSecrets(opts.Store, st.Spec.AppID(), st.Spec.EffectiveSecretNames())
+	if err != nil {
+		return nil, err
+	}
+	return Start(ctx, StartOptions{
+		Root:         opts.Root,
+		Spec:         st.Spec,
+		SecretValues: secretValues,
+		Progress:     opts.Progress,
+		Timeout:      opts.Timeout,
+	})
+}
+
+// Destroy removes an environment and everything durable about it: its
+// guest disk, its workspace, and its claim on the name. A running session
+// is stopped first — there is no way to delete a disk out from under a
+// live VM.
+func Destroy(ctx context.Context, root, name string) error {
+	st, err := LoadState(root, name)
+	if errors.Is(err, os.ErrNotExist) {
+		if _, statErr := os.Stat(Dir(root, name)); statErr != nil {
+			return fmt.Errorf("no session named %q", name)
+		}
+	} else if err == nil && st.Alive(root) {
+		if err := Stop(ctx, root, name); err != nil {
+			return err
+		}
+	}
+	return Remove(root, name)
+}
+
+// shortDigest trims a digest for an error message, where the point is
+// "these differ", not the hash itself.
+func shortDigest(d string) string {
+	if d == "" {
+		return "(none recorded)"
+	}
+	if len(d) > 19 {
+		return d[:19] + "…"
+	}
+	return d
 }
 
 func logTail(root, name string) string {

@@ -56,32 +56,35 @@ func (b *backend) Create(ctx context.Context, spec sandbox.Spec) (sandbox.Instan
 		return nil, err
 	}
 
-	name := instanceName(spec.AppName)
-	instanceDir := filepath.Join(cacheDir, "vm", name)
-	if err := os.MkdirAll(instanceDir, 0o755); err != nil {
+	// A spec that names a StateDir owns that directory: the instance is
+	// built into it once and re-attached to it on every boot after, and
+	// Close leaves it behind. Without one the instance is ephemeral and
+	// gets a throwaway dir in the cache that Close deletes.
+	persist := spec.StateDir != ""
+	instanceDir := spec.StateDir
+	if !persist {
+		instanceDir = filepath.Join(cacheDir, "vm", instanceName(spec.AppName))
+	}
+	if err := os.MkdirAll(instanceDir, 0o700); err != nil {
 		return nil, err
 	}
-	cleanup := func() { os.RemoveAll(instanceDir) }
+	diskPath := filepath.Join(instanceDir, diskFile)
+	seedPath := filepath.Join(instanceDir, seedFile)
 
-	diskPath := filepath.Join(instanceDir, "disk.img")
-	if err := cloneDisk(basePath, diskPath); err != nil {
-		cleanup()
-		return nil, fmt.Errorf("cloning guest disk: %w", err)
+	// Re-attach when durable state is already there. Everything below
+	// branches on this: a re-attached guest has its user, authorized_keys
+	// and fstab baked into the disk from the boot that created it, and
+	// cloud-init will not write them again (same instance-id).
+	reattach := false
+	if persist {
+		if _, err := os.Stat(diskPath); err == nil {
+			reattach = true
+		}
 	}
-
-	signer, authorizedKey, privKey, err := generateSSHKey()
-	if err != nil {
-		cleanup()
-		return nil, err
-	}
-	// RUNANYWHERE_DEBUG_KEEP=1: write the ephemeral SSH key next to the
-	// VM state and keep both after Close, so a failing guest can be
-	// inspected (ssh -i debug_id runner@<ip>) while the VM is alive and
-	// post-mortemed from the console log after.
-	debugKeep := os.Getenv("RUNANYWHERE_DEBUG_KEEP") != ""
-	if debugKeep {
-		if pemBlock, err := ssh.MarshalPrivateKey(privKey, "runanywhere-debug"); err == nil {
-			os.WriteFile(filepath.Join(instanceDir, "debug_id"), pem.EncodeToMemory(pemBlock), 0o600)
+	// Never remove a directory we re-attached to: it holds the environment.
+	cleanup := func() {
+		if !reattach {
+			os.RemoveAll(instanceDir)
 		}
 	}
 
@@ -94,11 +97,85 @@ func (b *backend) Create(ctx context.Context, spec sandbox.Spec) (sandbox.Instan
 		seedMounts = append(seedMounts, seedMount{Tag: tag, GuestPath: m.GuestPath})
 	}
 
-	seedPath := filepath.Join(instanceDir, "seed.iso")
-	userData := renderUserData(name, authorizedKey, os.Getuid(), seedMounts)
-	if err := writeSeedISO(seedPath, userData, renderMetaData(newInstanceID(), name), renderNetworkConfig()); err != nil {
-		cleanup()
-		return nil, fmt.Errorf("writing cloud-init seed: %w", err)
+	// RUNANYWHERE_DEBUG_KEEP=1: write the SSH key next to the VM state and
+	// keep both after Close, so a failing guest can be inspected
+	// (ssh -i debug_id runner@<ip>) while the VM is alive and post-mortemed
+	// from the console log after.
+	debugKeep := os.Getenv("RUNANYWHERE_DEBUG_KEEP") != ""
+
+	var name string
+	var signer ssh.Signer
+	var mac net.HardwareAddr
+	if reattach {
+		meta, err := readMeta(instanceDir)
+		if err != nil {
+			return nil, err
+		}
+		// The guest's fstab was written for one share set and cloud-init
+		// will not rewrite it. Booting anyway would give a VM whose /app
+		// silently isn't the caller's directory.
+		if !sameMounts(meta.Mounts, seedMounts) {
+			return nil, fmt.Errorf("environment in %s was created with a different mount set (%v, now %v) — its guest fstab cannot be rewritten; destroy it and start again", instanceDir, meta.Mounts, seedMounts)
+		}
+		name = meta.Hostname
+		if signer, err = loadSigner(filepath.Join(instanceDir, keyFile)); err != nil {
+			return nil, fmt.Errorf("reading the key for environment %s: %w", instanceDir, err)
+		}
+		if meta.MAC != "" {
+			if mac, err = net.ParseMAC(meta.MAC); err != nil {
+				return nil, fmt.Errorf("environment %s records an unusable MAC %q: %w", instanceDir, meta.MAC, err)
+			}
+		}
+		logf("Re-attaching to the existing guest disk in %s…", instanceDir)
+	} else {
+		name = instanceName(spec.AppName)
+		if err := cloneDisk(basePath, diskPath); err != nil {
+			cleanup()
+			return nil, fmt.Errorf("cloning guest disk: %w", err)
+		}
+		sshSigner, authorizedKey, privKey, err := generateSSHKey()
+		if err != nil {
+			cleanup()
+			return nil, err
+		}
+		signer = sshSigner
+		if persist {
+			// The disk outlives this process, so the key that reaches it
+			// has to as well.
+			if err := savePrivateKey(filepath.Join(instanceDir, keyFile), privKey); err != nil {
+				cleanup()
+				return nil, fmt.Errorf("saving the environment's key: %w", err)
+			}
+		} else if debugKeep {
+			if pemBlock, err := ssh.MarshalPrivateKey(privKey, "runanywhere-debug"); err == nil {
+				os.WriteFile(filepath.Join(instanceDir, debugKeyFile), pem.EncodeToMemory(pemBlock), 0o600)
+			}
+		}
+		instanceID := newInstanceID()
+		userData := renderUserData(name, authorizedKey, os.Getuid(), seedMounts)
+		if err := writeSeedISO(seedPath, userData, renderMetaData(instanceID, name), renderNetworkConfig()); err != nil {
+			cleanup()
+			return nil, fmt.Errorf("writing cloud-init seed: %w", err)
+		}
+		if persist {
+			// Generated here rather than inside the VM build, because a
+			// durable environment has to record the address it will keep
+			// asking DHCP for.
+			if mac, err = randomMAC(); err != nil {
+				cleanup()
+				return nil, err
+			}
+			if err := writeMeta(instanceDir, &instanceMeta{
+				Hostname:   name,
+				InstanceID: instanceID,
+				MAC:        mac.String(),
+				Mounts:     seedMounts,
+				Created:    time.Now(),
+			}); err != nil {
+				cleanup()
+				return nil, fmt.Errorf("recording instance metadata: %w", err)
+			}
+		}
 	}
 
 	logf("Starting sandbox VM…")
@@ -114,6 +191,7 @@ func (b *backend) Create(ctx context.Context, spec sandbox.Spec) (sandbox.Instan
 		Shares:      shares,
 		CPUs:        cpus,
 		MemoryBytes: defaultMemoryGiB << 30,
+		MAC:         mac,
 	})
 	if err != nil {
 		cleanup()
@@ -125,7 +203,7 @@ func (b *backend) Create(ctx context.Context, spec sandbox.Spec) (sandbox.Instan
 
 	// Boot failures keep instanceDir: the serial console log in it is
 	// the only way to see why a guest didn't come up.
-	consolePath := filepath.Join(instanceDir, "console.log")
+	consolePath := filepath.Join(instanceDir, consoleFile)
 	bootFail := func(err error) (sandbox.Instance, error) {
 		handle.stop()
 		logf("Boot diagnostics kept in %s", instanceDir)
@@ -133,13 +211,7 @@ func (b *backend) Create(ctx context.Context, spec sandbox.Spec) (sandbox.Instan
 		return nil, fmt.Errorf("%w (guest console: %s)", err, consolePath)
 	}
 
-	ip, err := handle.waitIP(bootCtx, bootTimeout)
-	if err != nil {
-		return bootFail(err)
-	}
-	logf("VM is up at %s; waiting for SSH…", ip)
-
-	client, err := dialSSH(bootCtx, net.JoinHostPort(ip, "22"), signer)
+	client, err := handle.dialGuest(bootCtx, signer, logf)
 	if err != nil {
 		return bootFail(err)
 	}
@@ -149,11 +221,27 @@ func (b *backend) Create(ctx context.Context, spec sandbox.Spec) (sandbox.Instan
 		handle:      handle,
 		ssh:         client,
 		instanceDir: instanceDir,
+		persist:     persist,
 		debugKeep:   debugKeep,
 	}
 	if err := inst.waitMounts(bootCtx, seedMounts); err != nil {
 		inst.Close(context.WithoutCancel(ctx))
 		return nil, err
+	}
+	if persist {
+		// Recorded per environment because this is where someone asks
+		// "can I checkpoint this box?". Apple refuses save/restore for
+		// configurations it cannot serialise — a virtio-fs share is one
+		// of them, and every RunAnywhere VM has /app.
+		ok, err := handle.saveRestoreSupported()
+		switch {
+		case err != nil:
+			logf("Checkpoint (save/restore) support: no — %v", err)
+		case ok:
+			logf("Checkpoint (save/restore) support: yes")
+		default:
+			logf("Checkpoint (save/restore) support: no")
+		}
 	}
 	logf("Sandbox ready.")
 	return inst, nil
@@ -169,6 +257,9 @@ type instance struct {
 	// applied; it happens once, on the first exec without registry
 	// access, and is never lifted for the instance's lifetime.
 	firewalled bool
+	// persist means instanceDir is the caller's StateDir: Close stops the
+	// VM but leaves its disk, so a later Create re-attaches to it.
+	persist bool
 	// debugKeep preserves the instance dir (console log, debug key)
 	// through Close for post-mortem inspection.
 	debugKeep bool
@@ -276,16 +367,38 @@ func (i *instance) ForwardPort(ctx context.Context, guestPort int) (string, erro
 	return addr, nil
 }
 
-// Close stops the VM and deletes its ephemeral state (disk, seed, EFI
-// vars). Data mounts live on the host and survive by design.
+// Pause suspends the guest's vCPUs. Nothing inside runs until Resume; the
+// SSH control connection is left open, and survives because neither end
+// sends anything while the guest is frozen.
+func (i *instance) Pause(ctx context.Context) error { return i.handle.pause(ctx) }
+
+// Resume restarts a paused guest, and is a no-op on a running one.
+func (i *instance) Resume(ctx context.Context) error { return i.handle.resume(ctx) }
+
+// Close stops the VM. A persistent instance keeps its state dir — that
+// directory is the environment, and a later Create re-attaches to it.
+// Otherwise the ephemeral state (disk, seed, EFI vars) is deleted; data
+// mounts live on the host and survive by design either way.
 func (i *instance) Close(ctx context.Context) error {
 	for _, f := range i.forwarders {
 		f.Close()
+	}
+	// The disk is about to outlive this process: flush the guest's page
+	// cache before the power goes away. Best-effort and bounded — a wedged
+	// guest must not block teardown, and the ACPI stop below plus ext4's
+	// journal are the real safety net.
+	if i.persist && i.ssh != nil {
+		syncCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+		runScript(syncCtx, i.ssh, "sync", nil, nil)
+		cancel()
 	}
 	if i.ssh != nil {
 		i.ssh.Close()
 	}
 	i.handle.stop()
+	if i.persist {
+		return nil
+	}
 	if i.debugKeep {
 		fmt.Fprintf(os.Stderr, "RUNANYWHERE_DEBUG_KEEP: VM state kept in %s\n", i.instanceDir)
 		return nil

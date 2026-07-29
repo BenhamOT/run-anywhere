@@ -21,8 +21,8 @@ Requires the `runanywhere` binary (https://github.com/BenhamOT/run-anywhere).
 ## Quick, no-grant work (scripts, snippets, scratch code)
 
 A session that asks for nothing — no repo dir, no network, no
-registries, no packages, no secrets, no capabilities, no ports — is
-zero-grant and needs no approval:
+registries, no packages, no secrets, no capabilities, no ports, and
+nothing kept after it stops — is zero-grant and needs no approval:
 
     runanywhere sandbox start --name scratch --runtime python3
     runanywhere sandbox exec scratch -- python3 /app/script.py
@@ -46,6 +46,12 @@ same shape is one `execute_code` call.
      `email-gmail` or `llm-anthropic`, granting a scoped egress
      allowlist plus the secrets its connector reads. For an agent that
      runs *inside* the box. Rides the digest by name and by expansion
+   - `--persist` — keep the environment's disk when it stops, so
+     `sandbox resume` re-attaches to the same box with everything it
+     installed. For a long-lived agent environment, not for one-off
+     repo work: it leaves a durable VM on the human's machine until
+     `sandbox destroy`, so it rides the digest, and the disk is bound
+     to that digest — a different policy cannot re-attach to it
    - `--runtime python3|node|go|…`, `--allow host1,host2`,
      `--forward 8000`, `--secret NAME`, `--setenv K=V` (never secret
      values — use `--secret`)
@@ -62,7 +68,10 @@ same shape is one `execute_code` call.
    `runanywhere sandbox logs work` for the transcript;
    `runanywhere sandbox install work <pkg…>` for additional packages
    (allowed only when the session was approved with `--registries`).
-5. `runanywhere sandbox stop work` when done.
+5. `runanywhere sandbox stop work` when done. A `--persist` environment
+   is parked rather than removed — `sandbox resume work` brings it back
+   with no new approval (the policy is the one already approved), and
+   `sandbox destroy work` is what actually deletes its disk.
 
 Never answer an approval prompt yourself, never pipe `y`, and never
 invent a digest. If the human declines, stop.
