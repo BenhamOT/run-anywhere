@@ -62,7 +62,7 @@ bundle of scoped egress + secrets (`internal/capability`, e.g.
 `email-gmail`, `llm-anthropic`) — each rides the summary and the digest
 like any other grant. This is the "agent in a box" surface: RunAnywhere
 confines the box; the operator's own agent code does the reasoning inside
-it (`examples/email-agent`). `persist` is what makes such a box durable:
+it. `persist` is what makes such a box durable:
 the environment keeps its disk across stops so an agent lives in it for
 weeks rather than rebuilding it per task. It is a grant too — a VM left
 on the operator's machine — so it rides the summary and the digest, and

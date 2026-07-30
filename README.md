@@ -1,160 +1,158 @@
 # RunAnywhere
 
-**A local sandbox for AI agents to run code in.** RunAnywhere gives a
-coding agent — Claude Code, Codex, any MCP client — an ephemeral VM on
-your own machine to execute code in: deny-by-default network egress, no
-host filesystem access beyond what a human approved, secrets scoped
-per-app in the OS keychain. It is a single static binary that installs
-nothing else — no Docker, no WSL2, no runtimes.
+**The sandbox your AI agent runs code in — locally, on your machine, with
+nothing else on it touched.**
 
-Today, when an agent is told "clone this repo and run it", or writes a
-script and executes it, that happens directly on your laptop with your
-real credentials in the environment. Cloud sandboxes (E2B, Daytona,
-Modal) fix this by moving execution off your machine, billed per second.
-RunAnywhere keeps it local and free. The agent gets:
+RunAnywhere gives a coding agent — Claude Code, Codex, any MCP client — an
+ephemeral Linux VM on your own machine to execute code in: network denied by
+default, no host filesystem access beyond a directory a human approved,
+secrets scoped per-checkout in the OS keychain. One static binary, nothing
+else to install — no Docker, no WSL2, no runtimes.
 
-- **`execute_code`** — run a snippet in a reused zero-grant VM (no
-  network, no secrets, no host access), with no approval round-trip.
-  Runtimes: `python3`, `python+uv`, `node`, `go`, `rust`, `ruby`,
-  `bash` — provisioned in the guest on demand.
-- **Persistent sandbox sessions** — boot a VM once, exec in it
-  repeatedly for build/test/debug loops. The isolation policy is fixed
-  when the session starts and can never be widened by an individual
-  exec. Sessions can mount a repo dir (or fetch a GitHub URL, no git
-  needed), use a private scratch workspace, provision a runtime at
-  boot, and transfer files in and out (workspace-scoped, 8 MB cap).
-- **Proposed dependencies** — the agent lists the packages it wants
-  (`pip`, `npm`, `gem`) in the session spec; they appear on the
-  approval summary and in the digest, and install at boot with
-  registry-phase egress. Sessions approved with `--registries` can also
-  install mid-session (`sandbox install` / `install_packages`).
+## Quick start
 
-Anything that grants access — a host directory, network egress, package
-registries, packages, secrets, forwarded ports — passes a human
-approval gate: `sandbox preflight` emits a readable summary of what the
-session wants plus a digest, the human approves in the agent's own
-conversation, and `sandbox start --approved=<digest>` refuses to boot
-if the policy changed since it was shown. A zero-grant session — one
-that asks for nothing — starts with no ceremony at all. There is no
-approval-skipping flag.
+Requires macOS on Apple Silicon or Intel — see [platform
+support](#platform-support).
 
-See [CLAUDE.md](CLAUDE.md) for the full project brief and
-[docs/](docs/README.md) for per-package documentation.
-
-## Install
-
-Prebuilt binaries are on the [releases
-page](https://github.com/BenhamOT/run-anywhere/releases) for macOS
-(arm64/amd64) and Linux (amd64/arm64):
+**1. Install** from the [releases
+page](https://github.com/BenhamOT/run-anywhere/releases):
 
 ```sh
+TAG=v0.1.0        # the tag from the releases page
+ARCH=darwin_arm64 # darwin_amd64 on an Intel Mac
 curl -fsSL -o runanywhere.tar.gz \
-  https://github.com/BenhamOT/run-anywhere/releases/latest/download/runanywhere_<tag>_darwin_arm64.tar.gz
+  "https://github.com/BenhamOT/run-anywhere/releases/download/${TAG}/runanywhere_${TAG}_${ARCH}.tar.gz"
 tar -xzf runanywhere.tar.gz && sudo mv runanywhere /usr/local/bin/
 ```
 
-The macOS binaries are codesigned with the virtualization entitlement.
-Until releases carry a Developer ID signature, a binary downloaded via a
-**browser** is quarantined by Gatekeeper — install via `curl` as above
-(the CLI doesn't set the quarantine attribute), or clear it with
-`xattr -d com.apple.quarantine runanywhere`.
+Downloading via a **browser** instead gets you a Gatekeeper quarantine until
+releases carry a Developer ID signature — clear it with `xattr -d
+com.apple.quarantine runanywhere`. Building from source (Go 1.25+) works too:
+`./scripts/build.sh`.
 
-## Add it to your agent (MCP)
-
-Serve the sandbox tools to Claude Code:
+**2. Hand it to your agent** — for any other MCP client, register
+`runanywhere mcp` as a stdio server:
 
 ```sh
 claude mcp add runanywhere -- runanywhere mcp
 ```
 
-For any other MCP client, register `runanywhere mcp` as a stdio server.
-Tools exposed: `execute_code`, `preflight`, `sandbox_start`,
-`sandbox_exec`, `install_packages`, `sandbox_write_file`,
-`sandbox_read_file`, `sandbox_list_files`, `sandbox_logs`,
-`sandbox_list`, `sandbox_stop`. The approval contract is enforced
-server-side: `preflight` returns the summary and digest, and
-`sandbox_start` refuses anything above zero-grant without a matching
-digest. Every request and tool call is logged to stderr (which MCP
-clients capture), or to a file with `runanywhere mcp --log-file PATH`
-for a durable audit trail.
+**3. Ask the agent to run something.** Prompts like these send it to the MCP
+server instead of your shell:
 
-This repo also ships a Claude Code skill
-([`.claude/skills/run-untrusted-repo`](.claude/skills/run-untrusted-repo/SKILL.md))
-that teaches an agent *when* to reach for the sandbox — "clone and run
-this", "does this repo work" — instead of installing and executing on
-the host.
+> Use runanywhere to work out X in a Python sandbox.
+>
+> Boot a runanywhere sandbox on this repo with pytest installed, then run the
+> test suite in it.
+>
+> Clone https://github.com/owner/repo into a runanywhere sandbox and see if it
+> builds.
+>
+> Start the dev server in a runanywhere sandbox with port 8000 forwarded.
+
+The first prompt is zero-grant and just runs. The rest want a repo mount,
+packages, a network grant or a forwarded port, so the agent will show you a
+summary of exactly what the VM may touch and wait for your approval before
+anything boots. The first boot downloads a ~600 MB Ubuntu base image and
+caches it; `runanywhere selftest` warms that cache and verifies the whole path
+end to end.
+
+To make an agent reach for the sandbox *without being asked*, copy the
+[`use-runanywhere` skill](.claude/skills/use-runanywhere/SKILL.md) into your
+project's `.claude/skills/` (or `~/.claude/skills/`). It teaches an agent when
+to sandbox and how to drive the approval flow.
+
+## What the agent gets
+
+Once it is registered, the agent has an MCP server whose tools write and run
+code inside the local VM: one-shot snippets in a throwaway zero-grant box
+(`execute_code`), or a longer-lived session it can exec in, install packages
+into, read and write files in, and run a dev server inside — on a local repo,
+a fetched GitHub URL, or a private scratch workspace. Runtimes (`python3`,
+`python+uv`, `node`, `go`, `rust`, `ruby`, `bash`) are provisioned on demand,
+egress stays deny-by-default unless a human granted hosts or a capability, and
+a session started with persistence becomes a durable environment it can resume
+later instead of rebuilding.
+
+The tools are listed in [docs/mcpserver.md](docs/mcpserver.md). Every request
+and tool call is logged to stderr, or to `runanywhere mcp --log-file PATH` for
+a durable audit trail.
+
+## Approval
+
+**You decide what the VM can reach.** The agent proposes the policy — a host
+directory, egress hosts, packages, capabilities, secrets, forwarded ports, a
+disk that outlives the session — and `preflight` shows it to you as a readable
+summary plus a digest. Nothing boots until you approve; `--approved=<digest>`
+refuses if the policy changed since you read it; no command can widen it
+afterwards. A session that asks for nothing skips the prompt, and there is no
+flag that skips it otherwise.
 
 ## CLI
+
+The same binary is a normal command-line tool; `runanywhere sandbox help` is
+the full reference.
 
 ```sh
 # Zero-grant session: no approval needed, because it can touch nothing
 runanywhere sandbox start --name scratch --runtime python3
 runanywhere sandbox exec scratch -- python3 -c 'print(40+2)'
 
-# Repo session with grants: preflight (no boot), have a human approve
-# the summary, then start non-interactively with the digest
-runanywhere sandbox preflight ./repo --registries --forward 8000 --json
-runanywhere sandbox start ./repo --registries --forward 8000 --approved=sha256:…
-runanywhere sandbox exec work -- pytest -q
-runanywhere sandbox stop work
+# With grants: preflight (nothing boots), have a human approve the summary,
+# then start with the digest it printed. A GitHub URL works as the dir, and
+# the session is named "work" unless you pass --name.
+runanywhere sandbox preflight ./repo --registries --forward 8000 --pkg pytest
+runanywhere sandbox start ./repo --registries --forward 8000 --pkg pytest \
+  --approved=sha256:…
 
-# A GitHub URL works in place of a local dir (tarball fetch, no git)
-runanywhere sandbox preflight https://github.com/owner/repo --registries
+# Words after -- are one command's argv, passed through as given; shell
+# syntax means asking for a shell
+runanywhere sandbox exec work -- sh -c 'cd /app && pytest -q | tail -5'
 
-# Propose dependencies: packages ride the approval summary and digest,
-# and install at session start with the runtime's package manager
-runanywhere sandbox preflight --runtime python3 --pkg requests --pkg 'numpy==2.1'
+# Anything meant to keep running is a process, not an exec
+runanywhere sandbox process start work web --ready-port 8000 -- npm run dev
+runanywhere sandbox process logs work web
 
-# Install mid-session (only in sessions approved with --registries)
-runanywhere sandbox install work requests
-
-# End-to-end backend acceptance test (first run downloads the ~600 MB
-# guest base image, cached afterwards)
-runanywhere selftest
+# Lifecycle: list reports status and why anything stopped
+runanywhere sandbox list
+runanywhere sandbox pause work   # also: resume, stop, destroy
 ```
 
-## Examples
+Secrets go in the keychain, read from stdin so no value reaches argv or shell
+history, and are injected by name (`--secret NAME`):
 
-- [`examples/email-agent`](examples/email-agent) — an agent *in* a box:
-  drafts Gmail replies (never sends), confined by the `email-gmail` and
-  `llm-anthropic` capabilities to those two APIs and nothing else.
-- [`examples/long-running-process`](examples/long-running-process) — a
-  heartbeat server that keeps its counters where each lifecycle
-  transition proves something different, plus a step-by-step manual test
-  of `--persist`, `pause`/`resume`, `stop`/`resume` and managed
-  processes.
+```sh
+printf %s "$TOKEN" | runanywhere secret set --repo ./repo MY_TOKEN
+```
+
+## Platform support
+
+- **macOS** — the working backend: a real Linux VM on
+  Virtualization.framework (Ubuntu cloud image, APFS-cloned disks,
+  cloud-init, virtio-fs mounts, exec and port forwarding over SSH,
+  deny-by-default nftables egress).
+- **Linux** — the binary builds and the CLI runs, but there is no sandbox
+  backend yet, so `sandbox start` fails. Next on the roadmap.
+- **Windows** — planned after Linux, and the hardest place to honour
+  "installs nothing".
 
 ## Development
 
 ```sh
 ./scripts/build.sh   # go build + codesign with the virtualization entitlement
-go test ./...
-go vet ./...
+go test ./... && go vet ./...
 ```
 
-Build with `scripts/build.sh`, not bare `go build` — the macOS backend
-(a real Linux VM on Virtualization.framework) needs the binary signed
-with the virtualization entitlement.
-
-Debugging the macOS backend:
-
-- `RUNANYWHERE_DEBUG_KEEP=1 runanywhere sandbox start …` keeps each
-  instance's state dir (console log, disk, and an SSH key written as
-  `debug_id`) after teardown instead of deleting it.
-- `runanywhere debugvm <dir>` (hidden command) boots a sandbox around a
-  local dir and executes stdin lines in it one at a time; a line
-  `:firewall host1,host2` applies the egress policy the way the run
-  phase would.
-- Guest processes occasionally die with spurious SIGILL/EIO under heavy
-  IO (observed rarely; the disk attachment now pins cached+fsync modes
-  and the firewall apply retries). If an install step dies with
-  "exited without exit status", re-run — and capture the console log
-  with `RUNANYWHERE_DEBUG_KEEP` if it recurs.
+Build with `scripts/build.sh`, not bare `go build` — the macOS backend needs
+the virtualization entitlement. Tests and vet run anywhere without it (they
+use an in-memory fake backend); anything touching the real VM path needs the
+signed binary plus `./runanywhere selftest`. Debugging notes for the VM
+backend are in [docs/sandbox-vz.md](docs/sandbox-vz.md#debugging).
 
 Conventions: single static Go binary, stdlib-only unless a dependency is
-boring and auditable, and every feature judged against the primary user —
-an agent driving the CLI or MCP surface on an operator's behalf, with
-the human owning approval. Containment beats convenience wherever the
-two pull against each other: anything that blurs what the sandbox will
-and won't allow is the wrong trade, because running unread code is the
-whole reason to reach for this.
+boring and auditable, and containment beats convenience wherever the two pull
+against each other — running unread code is the whole reason to reach for
+this.
+
+See [CLAUDE.md](CLAUDE.md) for the full project brief and current status, and
+[docs/](docs/README.md) for per-package documentation.

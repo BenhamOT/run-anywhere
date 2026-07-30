@@ -29,7 +29,7 @@ What sessions are built from:
 
 ## Direction
 
-[pivot-foundations.md](pivot-foundations.md) — the roadmap for
-capability-scoped agent environments ("Docker Desktop for agents"): the deeper
-work (per-API egress scoping, persistence, scope enforcement, a control-plane
-surface) beyond the shipped `internal/capability` slice.
+See CLAUDE.md's build order and known gaps for what is shipped and what is
+next. The deeper work beyond the shipped `internal/capability` slice is
+per-API egress scoping, capability scope enforcement, and a control-plane
+surface.

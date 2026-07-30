@@ -75,7 +75,6 @@ var capabilities = map[string]Capability{
 			"www.googleapis.com",
 		},
 		SecretNames: []string{"GMAIL_OAUTH_TOKEN"},
-		Setup:       "examples/email-agent/README.md",
 	},
 	"llm-anthropic": {
 		Name:    "llm-anthropic",

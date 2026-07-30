@@ -61,8 +61,8 @@ The project is a working end-to-end agent sandbox on macOS. The per-package docs
    (`internal/mcpserver`, `runanywhere mcp`, digest enforced server-side,
    `execute_code` as the code-interpreter shape), secrets (macOS keychain +
    env injection, `internal/secrets`), GitHub fetch without git
-   (`internal/fetch`), and the `run-untrusted-repo` Claude Code skill
-   (`.claude/skills/run-untrusted-repo/SKILL.md`).
+   (`internal/fetch`), and the `use-runanywhere` Claude Code skill
+   (`.claude/skills/use-runanywhere/SKILL.md`).
 3. ✅ Language/package expansion + proposed installs (2026-07-23):
    `internal/toolchain` now provisions python3, python+uv, node, go, rust,
    ruby, and bash, and maps package installs per runtime (pip/npm/gem)
@@ -82,9 +82,9 @@ The project is a working end-to-end agent sandbox on macOS. The per-package docs
    enforced policy via `EffectiveHosts`/`EffectiveSecretNames`, and rides the
    approval summary + digest like any grant (a capability makes a spec
    non-zero-grant). Surfaced on the CLI (`--capability`) and MCP
-   (`capabilities`). `examples/email-agent` is the bring-your-own-agent
-   proof: an agent that drafts (never sends) Gmail replies, running inside
-   the box, confined to the Gmail + Anthropic APIs. RunAnywhere stays
+   (`capabilities`). The bring-your-own-agent shape is an operator's own
+   agent running inside the box, confined to the capability's hosts — e.g.
+   Gmail + Anthropic for a drafting agent. RunAnywhere stays
    keyless/LLM-free — the box is scoped here; the agent reasons inside it.
    Remaining foundations (scope enforcement, a control-plane surface) are
    planned, not built; persistence + re-attach landed as step 6.
@@ -108,8 +108,8 @@ The project is a working end-to-end agent sandbox on macOS. The per-package docs
    worse than a failed start. `selftest` gained a second VM proving a
    registries session reaches pypi.org and is blocked from google.com.
    `docs/egress.md` documents both new packages.
-6. ✅ Persistence & long-lived environments — `docs/pivot-foundations.md`
-   B2 (2026-07-28): `--persist` / MCP `persist` makes a session a durable
+6. ✅ Persistence & long-lived environments
+   (2026-07-28): `--persist` / MCP `persist` makes a session a durable
    environment whose guest disk survives a stop, so an agent can live in a
    box for weeks instead of rebuilding it per task. Persistence is a grant
    (summary, digest, non-zero-grant — so `execute_code` can never acquire
@@ -225,7 +225,8 @@ Known gaps within the done steps:
 - Wildcard patterns parse in `internal/egress` but are refused by both
   `Spec.Validate` and the vz renderer, because a resolve-and-pin firewall
   cannot enforce one. They become usable when enforcement moves to a
-  name-aware guard (see `docs/pivot-foundations.md` B1).
+  name-aware guard (an in-guest proxy or DNS-aware filter that matches the
+  hostname per connection instead of pinning resolved addresses).
 - Managed processes have no supervision: one that crashes stays down and is
   reported `exited` (autostart is boot-level, not crash-level). Restart
   policies with backoff are the obvious next step, left out until something
@@ -245,7 +246,7 @@ Known gaps within the done steps:
   both surfaces cancel on their own timeouts. If agents turn out to want a
   failure instead, that is a one-line change in `execQueue.acquire`.
 
-See the README for debugging notes on the vz backend.
+See `docs/sandbox-vz.md` for debugging notes on the vz backend.
 
 ### Positioning risks to keep in view
 
@@ -444,7 +445,7 @@ clonefile_other.go) so the package compiles on every platform.
   places that *describe* the grant set in prose and drift silently because
   no test reads them: `sandboxUsage` in `cmd/runanywhere/sandboxcmd.go`
   (its zero-grant sentence and policy-flag list) and the
-  `run-untrusted-repo` skill. Capabilities shipped without either, so the
+  `use-runanywhere` skill. Capabilities shipped without either, so the
   skill told agents a `--capability` session was zero-grant and needed no
   approval; the usage text still described the pre-scoping `--registries`.
   A grant an agent never learns about is a grant it will not put in front
@@ -523,7 +524,7 @@ invariants change.
   egress-policy cases. First run downloads a ~600 MB base image (cached).
 - Debugging the VM: `RUNANYWHERE_DEBUG_KEEP=1` keeps instance state dirs;
   hidden `runanywhere debugvm <dir>` gives an interactive exec loop
-  (details in the README's Development section).
+  (details in `docs/sandbox-vz.md`'s Debugging section).
 - Releases: pushing a `v*` tag runs `.github/workflows/release.yml` —
   vet/test, then prebuilt binaries for darwin arm64/amd64 (cgo, codesigned
   with the vz entitlement on a macOS runner) and static linux amd64/arm64,

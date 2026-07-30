@@ -184,7 +184,14 @@ Known limitations (also in `CLAUDE.md`'s known-gaps list):
 
 ## Debugging
 
-`RUNANYWHERE_DEBUG_KEEP=1` keeps instance state dirs; the hidden
-`runanywhere debugvm <dir>` command boots a VM around a local dir and
-gives an interactive exec loop (`:firewall host1,host2` applies the run
-phase egress policy). Details in the README's Development section.
+- `RUNANYWHERE_DEBUG_KEEP=1 runanywhere sandbox start …` keeps each
+  instance's state dir (console log, disk, and an SSH key written as
+  `debug_id`) after teardown instead of deleting it.
+- `runanywhere debugvm <dir>` (hidden command) boots a sandbox around a local
+  dir and executes stdin lines in it one at a time; a line
+  `:firewall host1,host2` applies the egress policy the way the run phase
+  would.
+- Guest processes rarely die with spurious SIGILL/EIO under heavy IO (the
+  disk attachment pins cached+fsync modes and the firewall apply retries).
+  If an install step fails with "exited without exit status", re-run — and
+  capture the console log with `RUNANYWHERE_DEBUG_KEEP` if it recurs.
