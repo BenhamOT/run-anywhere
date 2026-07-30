@@ -522,6 +522,23 @@ invariants change.
   codesign with `build/vz.entitlements`), then `./runanywhere selftest` —
   the backend's e2e acceptance test: boot, exec, repo mount, and all three
   egress-policy cases. First run downloads a ~600 MB base image (cached).
+- `./scripts/install.sh` puts the repo's binary on the PATH
+  (`/usr/local/bin/runanywhere`, or `--prefix DIR`): it rebuilds via
+  `build.sh` first (`--no-build` to skip), swaps atomically through a
+  temp name so a running process is never rewritten under itself, and
+  verifies the *installed* file still carries the virtualization
+  entitlement — an unsigned or stale binary in place of a signed one is a
+  vz backend that dies at boot, so the check belongs after the copy rather
+  than before it. It also warns when sessions are running (their daemons
+  keep the old binary until restarted) and when any *other* `runanywhere`
+  sits on PATH — every one of them, not just the first hit, because PATH
+  order is not a property of the machine but of the shell: a `~/.zshrc`
+  that prepends `~/.local/bin` (uv's `env` script does) puts it ahead of
+  `/usr/local/bin` in a fresh login shell while leaving it behind in the
+  shell running the installer, so `command -v` alone reports the winner
+  *here* and stays silent about the copy that wins *there* (fixed
+  2026-07-30, after a stale install shadowed a fresh one for two days).
+  It also says so when the install prefix is not on PATH at all.
 - Debugging the VM: `RUNANYWHERE_DEBUG_KEEP=1` keeps instance state dirs;
   hidden `runanywhere debugvm <dir>` gives an interactive exec loop
   (details in `docs/sandbox-vz.md`'s Debugging section).
