@@ -65,6 +65,10 @@ same shape is one `execute_code` call.
    changed since review: re-preflight, re-ask.
 4. Iterate: `runanywhere sandbox exec work -- <command>` for each step —
    output and exit code come back; each exec is a fresh shell in `/app`.
+   The words after `--` are one command's argv, so quoting is preserved
+   and nothing is re-split: write `-- python3 -c 'print(40+2)'` and it
+   arrives intact. Shell syntax — pipes, `&&`, redirects, globs — means
+   asking for a shell: `-- sh -c 'cd /app && pytest -q | tail -5'`.
    `runanywhere sandbox logs work` for the transcript;
    `runanywhere sandbox install work <pkg…>` for additional packages
    (allowed only when the session was approved with `--registries`).
@@ -72,6 +76,36 @@ same shape is one `execute_code` call.
    is parked rather than removed — `sandbox resume work` brings it back
    with no new approval (the policy is the one already approved), and
    `sandbox destroy work` is what actually deletes its disk.
+
+## Anything that keeps running is a process, not an exec
+
+An exec runs a command and waits for it to end. For a dev server, a
+worker, or anything else meant to stay up, do **not** wrap it in
+`nohup … &` inside an exec — use a managed process:
+
+    runanywhere sandbox process start work web --ready-port 8000 -- npm run dev
+    curl http://127.0.0.1:8000/          # via --forward
+    runanywhere sandbox process logs work web
+    runanywhere sandbox process list work
+    runanywhere sandbox process stop work web
+
+It gets a name, its own log inside the guest, a status the guest is
+actually asked for, and an off switch; it stays out of the session's
+command queue, so execs still work while it runs, and the session will
+not idle out while it is up. `process start` returns once the process
+has proved it stayed up — if it died immediately you get its log back
+instead of a false success. Over MCP these are `start_process`,
+`stop_process`, `list_processes` and `process_logs`.
+
+This grants nothing new: a process runs the commands an exec could
+already run, under the policy the human approved, so it needs no new
+preflight. The one flag to ask a human about first is `--autostart`
+(`autostart: true`), which runs that command again on **every boot** of a
+`--persist` environment, unattended.
+
+Restarting a process by name (no command) keeps what it was recorded
+with — command, ready port and autostart. Leave `autostart` out when you
+restart one: sending `false` switches off a setting the human agreed to.
 
 Never answer an approval prompt yourself, never pipe `y`, and never
 invent a digest. If the human declines, stop.

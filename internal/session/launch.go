@@ -180,6 +180,10 @@ func claim(root string, spec Spec) (*State, error) {
 		st.Digest = prev.Digest
 		st.Provisioned = prev.Provisioned
 		st.Workspace = prev.Workspace
+		// The processes are as much a part of the environment as its disk:
+		// dropping them here is how a resumed box comes back with nothing
+		// running in it and no record that anything ever was.
+		st.Processes = prev.Processes
 	case spec.Persist:
 		st.Digest = spec.Digest()
 	}

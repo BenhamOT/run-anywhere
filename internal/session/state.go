@@ -58,7 +58,26 @@ type State struct {
 	Provisioned *Provisioned `json:"provisioned,omitempty"`
 	// Stopped is when a persistent environment was last parked.
 	Stopped time.Time `json:"stopped,omitempty"`
+	// StopReason says why it was parked (see the Stop* constants). An
+	// environment whose job is to keep something running has to be able to
+	// answer "why is my thing off?" without a log grep — the idle timeout,
+	// the lifetime cap and an explicit stop look identical otherwise.
+	StopReason string `json:"stop_reason,omitempty"`
+	// Processes are the managed processes this session was told to run —
+	// the long-running work an exec has no home for. They outlive the
+	// daemon, which is what lets a resumed environment bring its work back
+	// with it (for the ones marked Autostart). Liveness is never read from
+	// here: it is always a probe against the running guest.
+	Processes []ManagedProcess `json:"processes,omitempty"`
 }
+
+// Why a session is not running, as recorded in state.json.
+const (
+	StopRequested  = "requested" // `sandbox stop`, or the stop op
+	StopIdle       = "idle"      // no client contact and nothing running
+	StopMaxAge     = "max-age"   // the hard lifetime cap
+	StopTerminated = "terminated"
+)
 
 // Provisioned is the toolchain state baked into a persistent environment's
 // disk by an earlier boot.

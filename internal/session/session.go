@@ -424,12 +424,24 @@ func (s *Spec) Render() string {
 		w("            it installs, downloads or writes stays on your machine and")
 		w("            is there again on `sandbox resume %s`.", s.Name)
 		w("            Removed only by `sandbox destroy %s`.", s.Name)
+		// A durable box can be given long-running work, and work marked to
+		// autostart runs on every boot with nobody watching. That widens
+		// nothing — a managed process is confined to this same policy, which
+		// is why it is not in the digest — but it is a fact about what this
+		// environment can become, so it is said here rather than discovered.
+		w("  Processes it can be given named long-running processes (a server, a")
+		w("            worker), and any marked to autostart run again every time")
+		w("            it boots. They are confined to this same policy.")
 	}
+	// The idle line has to account for those processes: a box with work in it
+	// is not idle, and saying it "stops by itself after 30m without a
+	// command" would be a promise the daemon deliberately no longer keeps.
 	switch idle := s.Idle(); {
 	case idle > 0 && s.Persist:
-		w("  Idle      parks itself after %s without a command, disk kept", idle)
+		w("  Idle      parks itself after %s with no command and nothing running,", idle)
+		w("            disk kept")
 	case idle > 0:
-		w("  Idle      stops by itself after %s without a command", idle)
+		w("  Idle      stops by itself after %s with no command and nothing running", idle)
 	default:
 		w("  Idle      no timeout — runs until `sandbox stop %s`", s.Name)
 	}

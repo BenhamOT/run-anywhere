@@ -29,6 +29,8 @@ A session is a **fixed, human-approved policy** (`session.Spec`) plus one VM hel
 
 Alongside these are lifecycle verbs that grant nothing: `pause`/`resume` (suspend the guest and bring it back — `resume` also boots a stopped persistent environment, re-using the spec it already recorded), `stop` (removes an ephemeral session, parks a persistent one), and `destroy` (the only thing that deletes a durable environment).
 
+**Managed processes** are the other half of the surface, and grant nothing either: an `exec` runs a command and waits for it to end, while `sandbox process start|stop|list|logs` (MCP: `start_process` / `stop_process` / `list_processes` / `process_logs`) is for the work that is *supposed* to keep running — a dev server, a worker. A process gets a name, its own log inside the guest, a status probed from the guest rather than remembered, and an off switch; it stays out of the exec queue, and a session with one running does not idle out. It runs the commands an exec could already run under the same approved policy, so it is absent from `ZeroGrant`/`Digest`/`Render`'s grant lines — the one exception being `--autostart` (replay on every boot of a `--persist` environment), which is opt-in per process, named on a persistent environment's approval screen, and logged by name on every boot that replays it.
+
 Approval has two forms, same facts: the interactive TTY prompt on `sandbox start`, or the agent path — `sandbox preflight [--json]` emits the summary + a spec digest, a human approves in the agent's conversation, and `start --approved=<digest>` refuses on drift. A **zero-grant** spec (nothing granted at all) starts with no ceremony — that is what makes `execute_code` a single tool call. `confirm` hard-fails on non-TTY stdin; there is no approval-skipping flag. Once running, no exec can widen the policy; mid-session package installs (`sandbox install` / `install_packages`) are permitted only when the approved policy already allows registries.
 
 ## Security posture
@@ -41,7 +43,7 @@ This is the headline feature, not a footnote. A user who wanted convenience alon
 - Secrets live in the OS keychain (`runanywhere secret set` stores them there, reading the value from stdin so it never touches argv), injected as env vars at launch, scoped per-app.
 - Agent-supplied package names pass a strict character-set validator and are quoted into RunAnywhere-authored install commands — no flag smuggling, no shell syntax.
 
-## Build order and current status (updated 2026-07-28)
+## Build order and current status (updated 2026-07-29)
 
 The project is a working end-to-end agent sandbox on macOS. The per-package docs in `docs/` are the detailed source of truth — keep them current alongside this summary (the README deliberately carries no status section).
 
@@ -128,13 +130,60 @@ The project is a working end-to-end agent sandbox on macOS. The per-package docs
    usable. Not built: VM-state snapshots — but the probe now in `selftest`
    reports Apple *does* support save/restore for our config on macOS 15.6 /
    arm64, so that is an opportunity, not a blocked path.
-7. ⬜ The Linux backend (fastest to iterate on; CI-friendly) — and its secret
+7. ✅ Long-running processes get a home in the session model
+   (2026-07-29) — the last thing standing between an agent and "start the
+   dev server, then curl it".
+   Three fixes with one root cause (the surface assumed every command
+   terminates): (a) `runGuest` in the vz backend drives an exec's result
+   from the remote **exit status** instead of `ssh.Session.Wait`, whose
+   channel-EOF dependency let any process that inherited the SSH pipes
+   decide when a command "finished" — a detached `uv run` server wedged the
+   session's whole exec queue, silently and unrecoverably over MCP;
+   (b) **managed processes** (`internal/session/process.go` + four daemon
+   ops, on both surfaces): named, supervised, launched under `setsid` with
+   a per-process log on the guest disk, liveness probed from the guest
+   (pid in `/dev/shm`, so a tmpfs makes it boot-scoped by construction — the
+   same reasoning as the daemon's flock), state in `state.json`, and
+   opt-in replay on resume; (c) idle now means "no client contact **and**
+   nothing running", and every stop records its reason
+   (`State.StopReason`) so `sandbox list` can answer "why is my thing off?".
+   Plus: a contended exec queue tells the caller what holds it instead of
+   hanging, and each exec runs in its own session so a cancelled one no
+   longer leaves an orphaned `bash → uv → server` tree behind (which
+   accumulated in a `--persist` box). `selftest` gained the exec half on a
+   real VM; the process half is covered against the fake backend.
+8. ✅ A pause stops being able to destroy the box (2026-07-29) — the same
+   class of bug as step 7, one layer down: that surface assumed every
+   command terminates, this one assumed the guest connection outlives
+   everything on it. An instance holds exactly one SSH connection and
+   every exec, liveness probe and forwarded port rides it. A **forwarded
+   port stays reachable from the host for the whole pause**, so a
+   connection arriving then was tunnelled into a guest with stopped
+   vCPUs; nothing acknowledged it, the host TCP stack gave up after ~2
+   minutes, and the connection everything else depended on was gone for
+   good — `dialGuest` ran once at boot and nothing ever re-dialled. The
+   listener stayed open throughout, so the box came back reporting
+   `ready` and answering every connection with an instant reset: it read
+   as a broken server, not a broken tunnel, and one browser tab left open
+   on `localhost:8080` was enough to cause it. Two halves, both needed:
+   `Pause` closes a forwarding gate *before* the vCPUs stop (a forwarder
+   now asks for the connection per accepted connection instead of
+   capturing one, so a paused box refuses fast and keeps its host
+   address), and `Resume` probes the old connection and re-dials when it
+   did not survive — re-creating nothing inside the guest, which never
+   rebooted. `sandbox.Instance` states both as backend obligations.
+   Covered three ways: real in-process SSH server tests for the forwarder
+   (`forward_test.go`, no VM needed, and they fail against the old
+   behaviour), a `sandboxtest` fake that can model a dead transport
+   (`BreakTransport`) for the seam contract, and `selftest`'s persistence
+   case, which now pauses with a live forward and connects through it.
+9. ⬜ The Linux backend (fastest to iterate on; CI-friendly) — and its secret
    store (`internal/secrets` currently has a darwin keychain impl + stub).
    Worth more than its position suggests: the wedge user's agent is often
    running on Linux or in CI, so this is the platform that serves the
    primary user, not just the easy one.
-8. ⬜ Windows backend; then prebuilt per-stack base images, memory/disk
-   caps, save/restore, real signing/notarization, Wasm tier exploration.
+10. ⬜ Windows backend; then prebuilt per-stack base images, memory/disk
+    caps, save/restore, real signing/notarization, Wasm tier exploration.
 
 **Removed (2026-07-23): the `runanywhere.md` manifest and the
 manifest-driven `run` flow.** `internal/manifest`, `internal/genmanifest`,
@@ -177,6 +226,24 @@ Known gaps within the done steps:
   `Spec.Validate` and the vz renderer, because a resolve-and-pin firewall
   cannot enforce one. They become usable when enforcement moves to a
   name-aware guard (see `docs/pivot-foundations.md` B1).
+- Managed processes have no supervision: one that crashes stays down and is
+  reported `exited` (autostart is boot-level, not crash-level). Restart
+  policies with backoff are the obvious next step, left out until something
+  asks for them. Restarting one by hand is `process start <session> <name>`
+  with no command, which restores everything recorded about it.
+- A process's liveness is checked for one second after launch, so one that
+  dies after two is reported as started and shows up as `exited` on the next
+  list. `--ready-port` covers the case that matters — a server that has not
+  finished binding when the agent's first `curl` arrives — by waiting up to
+  30s for the port; a readiness *command* would cover the rest and is not
+  implemented. Process logs are never rotated (they append across boots on
+  the guest disk), are unreachable while the box is stopped, and a paused box
+  reports its processes as `unknown` — suspended is neither running nor gone.
+- The exec queue's wait is unbounded on purpose: a queued command is told
+  immediately what it is waiting for and then waits, because any hard cap
+  either breaks a legitimate long build or is too long to mean anything, and
+  both surfaces cancel on their own timeouts. If agents turn out to want a
+  failure instead, that is a one-line change in `execQueue.acquire`.
 
 See the README for debugging notes on the vz backend.
 
@@ -280,6 +347,65 @@ clonefile_other.go) so the package compiles on every platform.
   however the daemon dies and locks never survive a reboot, so pid reuse
   and restarts are both handled by construction. Keep it that way: a new
   liveness check must ask the lock, not the pid.
+- A managed process's liveness follows the same rule, one level down: the
+  daemon never reports a process running because it remembers a pid. It asks
+  the guest, and the pid it asks about lives in `/dev/shm` — a tmpfs, so it
+  cannot survive a reboot — with the probe additionally checking the pid is
+  still a session leader under its own number so a recycled pid is harmless.
+  A new process status must be a guest-side probe scoped to the current
+  boot, never a number compared across one.
+- A managed process is not a grant, and must not become one: it runs the
+  commands an exec could already run under the approved policy, so nothing
+  about it belongs in `ZeroGrant`, `Digest`, or `Render`'s grant lines. What
+  it *did* change is what an existing approval line means — a persistent
+  environment can now be given work that runs on every boot — so `Render`
+  says so, and autostart stays opt-in per process. Keep both halves: the
+  moment a process could reach something the session's policy does not
+  already allow, it becomes a grant and needs the whole checklist below.
+- Opt-in governs how autostart is switched ON, and nothing else may switch
+  it off silently. A `start` on a process the session already records is a
+  switch, not a description: it restores the recorded command, `ReadyPort`
+  **and** `Autostart`, and only an explicit false clears it. That is why the
+  argument is a `*bool` from `request.Autostart` up through
+  `session.StartProcess` to the CLI's `fs.Visit` check and MCP's pointer
+  field — for a bool, "not passed" and "passed as false" are one value, and
+  taking the flag at face value (fixed 2026-07-29) meant an agent restarting
+  a crashed server by name silently un-armed the replay a human had been
+  asked about. Any future per-process setting a human is asked about
+  inherits this shape.
+- A paused sandbox carries no traffic, and a resumed one is usable again.
+  Both are backend obligations (`sandbox.Instance`), because the thing at
+  risk lives below the session layer: the daemon guards exec, install and
+  every process op against a paused guest, but a **forwarded port is not
+  its to guard** — it is served by the backend and is the one part of a
+  paused box still reachable from outside. Whatever a backend uses to
+  reach the guest, passing those bytes through writes into something that
+  cannot answer, and the connection that dies is the one every exec and
+  probe also rides. Equally, nothing above the seam re-creates an
+  instance: for the session layer a resume *is* the whole repair, so a
+  backend that returns a live VM it can no longer reach has reported
+  success for a box nothing can use. Keep both halves — a gate that
+  refuses without tearing the listener down (the host address must
+  survive the pause), and a resume that rebuilds what the pause cost.
+- An exec ends when its foreground command does. Backends must derive that
+  from the guest's exit status, never from the output stream closing: a
+  process the command leaves running inherits the channel's pipes, and
+  letting EOF define completion hands a detached process the power to wedge
+  the session's exec queue for as long as it lives — which is exactly what a
+  backgrounded `uv run` server used to do. Anything long-lived belongs in a
+  managed process, not in an exec that is quietly never going to return.
+- A command line built from argv goes through `session.ShellCommand`
+  (`internal/session/shell.go`), never `strings.Join(words, " ")`. The
+  protocol carries one string because that is what the guest shell runs, and
+  MCP's `command` argument is already one — but a CLI is handed a real argv,
+  and flattening it does not refuse the command, it silently runs a
+  *different* one: `bash -c 'echo one; echo two'` becomes the line `bash -c
+  echo one; echo two`, which the shell reads as `bash -c echo` with
+  `$0="one"`. Both CLI call sites did this until 2026-07-29, which is also
+  why the README's own `python3 -c 'print(40+2)'` example was a guest syntax
+  error. Quoting is implemented exactly once (`shQuote`, shared with the
+  process scripts): a second copy is how one caller ends up weaker than
+  another. Words after `--` are argv; shell syntax means `sh -c '…'`.
 - Durable guest state is bound to the digest that created it. A persistent
   environment records its approved digest in `state.json`, and `claim`
   (launch.go) refuses any start whose spec digests differently — the whole
@@ -326,7 +452,28 @@ clonefile_other.go) so the package compiles on every platform.
   place to check: a grant that changes what an *existing* line on the
   approval screen means (persistence falsifies "removed with the session"
   and "stops by itself") has to edit those lines too, not just append
-  its own.
+  its own. And one more place, which is code rather than prose:
+  `makeSessionPreflight` rebuilds the `sandbox start` command a human is
+  handed, so a field missing there prints a command that boots a *different*
+  session than the one just approved.
+- The printed start command must boot the session the summary described.
+  `makeSessionPreflight` is not a convenience — it is the approval screen's
+  other half, and it must carry every flag that can change what `Render()`
+  says or what `Digest()` covers, not merely the grants. Both halves have
+  broken (fixed 2026-07-29): dropping `--idle` printed a command that stops
+  itself after 30m under a summary reading "no timeout", and dropping
+  `--setenv` — not a grant, absent from `ZeroGrant`, but *in* the digest —
+  printed a command carrying an `--approved` value its own flags could not
+  produce, so `start` refused it outright. It is built as an argv and
+  rendered through `session.ShellCommand`, because a repo dir or a
+  `--setenv` value may contain spaces and an un-copy-pasteable command is
+  the same defect in a different costume. `TestStartCommandRoundTrip`
+  (`cmd/runanywhere/sandboxcmd_test.go`) parses the printed command back
+  through the real flag parsing and asserts the resulting spec's `Render()`
+  and `Digest()` match what was approved; keep new spec fields in that
+  table. MCP needs none of this — its `preflight` returns `Render()` plus
+  the digest and the agent re-sends its own arguments, so there is no
+  reconstruction to drift.
 - The digest is a function of the *grants*, never of their spelling. Any
   grant expressed as a name gets canonicalised in `Validate` **in place**
   (so Render and the preflight flag list show what the digest covers) AND
@@ -346,7 +493,9 @@ clonefile_other.go) so the package compiles on every platform.
   over Apple's virtio-fs is slow and flaky. This is also why a persistent
   environment carries its toolchain across a resume: the guest disk is
   what persists, so anything parked on the /app mount instead would be the
-  only thing that didn't.
+  only thing that didn't. Managed-process logs follow the same rule and for
+  the same reasons, plus one more: a process's output belongs to the box,
+  not to the user's repo.
 - The workspace is always mounted at `/app` in the guest
   (`session.GuestAppDir`, mirrored by the vz backend's constant).
 - Session file ops never reach outside the workspace mount

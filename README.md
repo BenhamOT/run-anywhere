@@ -118,6 +118,11 @@ runanywhere selftest
 - [`examples/email-agent`](examples/email-agent) — an agent *in* a box:
   drafts Gmail replies (never sends), confined by the `email-gmail` and
   `llm-anthropic` capabilities to those two APIs and nothing else.
+- [`examples/long-running-process`](examples/long-running-process) — a
+  heartbeat server that keeps its counters where each lifecycle
+  transition proves something different, plus a step-by-step manual test
+  of `--persist`, `pause`/`resume`, `stop`/`resume` and managed
+  processes.
 
 ## Development
 

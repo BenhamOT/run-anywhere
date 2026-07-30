@@ -7,6 +7,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -14,6 +15,7 @@ import (
 	"regexp"
 	"runtime"
 	"strings"
+	"sync"
 	"time"
 
 	"golang.org/x/crypto/ssh"
@@ -31,6 +33,16 @@ const (
 	// bootTimeout covers EFI boot + cloud-init user setup + sshd on
 	// first boot of a fresh image.
 	bootTimeout = 5 * time.Minute
+	// sshProbeTimeout bounds the "is the old connection still good?" check
+	// on resume. A live connection answers in milliseconds; a dead one is
+	// usually already in error. The budget is for the in-between case — a
+	// socket the host has not given up on yet — where waiting longer only
+	// delays the reconnect that is going to happen anyway.
+	sshProbeTimeout = 5 * time.Second
+	// reconnectTimeout bounds re-dialling after a resume. The guest is
+	// already up, so this covers sshd being briefly unready and a DHCP
+	// lease still settling, not a boot.
+	reconnectTimeout = 90 * time.Second
 )
 
 func newPlatformBackend() sandbox.Backend { return &backend{} }
@@ -219,6 +231,8 @@ func (b *backend) Create(ctx context.Context, spec sandbox.Spec) (sandbox.Instan
 	inst := &instance{
 		spec:        spec,
 		handle:      handle,
+		signer:      signer,
+		logf:        logf,
 		ssh:         client,
 		instanceDir: instanceDir,
 		persist:     persist,
@@ -248,14 +262,26 @@ func (b *backend) Create(ctx context.Context, spec sandbox.Spec) (sandbox.Instan
 }
 
 type instance struct {
-	spec        sandbox.Spec
-	handle      *vmHandle
+	spec   sandbox.Spec
+	handle *vmHandle
+	// signer is kept because the SSH connection is not established once
+	// and for all: a resume may have to dial the guest again.
+	signer ssh.Signer
+	logf   func(string, ...any)
+	// sshMu guards ssh and paused. Everything the instance can do to the
+	// guest — execs, liveness probes, every forwarded port — rides that one
+	// connection, and Resume can replace it underneath all of them.
+	sshMu       sync.Mutex
 	ssh         *ssh.Client
+	paused      bool
 	instanceDir string
 	forwarders  []*forwarder
 	// firewalled records that the runtime egress policy has been
 	// applied; it happens once, on the first exec without registry
 	// access, and is never lifted for the instance's lifetime.
+	// firewallMu guards the latch, because Exec can be called concurrently
+	// (control-plane commands bypass the daemon's exec queue by design).
+	firewallMu sync.Mutex
 	firewalled bool
 	// persist means instanceDir is the caller's StateDir: Close stops the
 	// VM but leaves its disk, so a later Create re-attaches to it.
@@ -276,7 +302,7 @@ func (i *instance) waitMounts(ctx context.Context, mounts []seedMount) error {
 	script := strings.Join(checks, " && ")
 	deadline := time.After(90 * time.Second)
 	for {
-		code, err := runScript(ctx, i.ssh, script, nil, nil)
+		code, err := runScript(ctx, i.client(), script, nil, nil)
 		if err == nil && code == 0 {
 			return nil
 		}
@@ -296,14 +322,22 @@ func (i *instance) Exec(ctx context.Context, cmd sandbox.Command) (int, error) {
 	// phase rather than on a registry flag is what makes it fire in every
 	// session: a registries-approved session used to skip the lockdown
 	// entirely and run with no firewall at all.
+	//
+	// The lock is held only across the check-and-apply, not the command:
+	// the session daemon serialises the execs an agent asks for, but its
+	// control-plane commands (a managed process's liveness probe, a log
+	// tail) deliberately run alongside them, and two of those arriving at
+	// once must not race the latch or apply the ruleset twice.
+	i.firewallMu.Lock()
 	if cmd.Phase == sandbox.PhaseRun && !i.firewalled {
 		if err := i.applyFirewall(ctx); err != nil {
+			i.firewallMu.Unlock()
 			return -1, err
 		}
 		i.firewalled = true
 	}
-	script := buildScript(i.spec, cmd, guestAppDir)
-	return runScript(ctx, i.ssh, script, cmd.Stdout, cmd.Stderr)
+	i.firewallMu.Unlock()
+	return runGuest(ctx, i.client(), buildScript(i.spec, cmd, guestAppDir), cmd.Stdout, cmd.Stderr)
 }
 
 func (i *instance) applyFirewall(ctx context.Context) error {
@@ -322,7 +356,7 @@ func (i *instance) applyFirewall(ctx context.Context) error {
 	var lastErr error
 	for attempt := 1; attempt <= 3; attempt++ {
 		var out strings.Builder
-		code, err := runScript(ctx, i.ssh, "sudo -n sh -c "+shellQuote(script), &out, &out)
+		code, err := runScript(ctx, i.client(), "sudo -n sh -c "+shellQuote(script), &out, &out)
 		if err == nil && code == 0 {
 			lastErr = nil
 			break
@@ -345,7 +379,7 @@ func (i *instance) applyFirewall(ctx context.Context) error {
 	// conntrack catches up; probe until the exec path is stable again.
 	deadline := time.After(15 * time.Second)
 	for {
-		if code, err := runScript(ctx, i.ssh, "true", nil, nil); err == nil && code == 0 {
+		if code, err := runScript(ctx, i.client(), "true", nil, nil); err == nil && code == 0 {
 			return nil
 		}
 		select {
@@ -359,7 +393,7 @@ func (i *instance) applyFirewall(ctx context.Context) error {
 }
 
 func (i *instance) ForwardPort(ctx context.Context, guestPort int) (string, error) {
-	f, addr, err := startForward(i.ssh, guestPort)
+	f, addr, err := startForward(i.forwardSSH, guestPort)
 	if err != nil {
 		return "", err
 	}
@@ -367,13 +401,123 @@ func (i *instance) ForwardPort(ctx context.Context, guestPort int) (string, erro
 	return addr, nil
 }
 
-// Pause suspends the guest's vCPUs. Nothing inside runs until Resume; the
-// SSH control connection is left open, and survives because neither end
-// sends anything while the guest is frozen.
-func (i *instance) Pause(ctx context.Context) error { return i.handle.pause(ctx) }
+// client is the instance's current connection to the guest. Read under the
+// lock because Resume can replace it while an exec or a probe is running.
+func (i *instance) client() *ssh.Client {
+	i.sshMu.Lock()
+	defer i.sshMu.Unlock()
+	return i.ssh
+}
+
+// forwardSSH is what a forwarded port tunnels through, and the one place
+// that refuses while the guest is paused.
+//
+// A frozen guest cannot acknowledge anything, so bytes written into the
+// connection sit unacked until the host TCP stack gives up on it — which
+// takes the connection down permanently, and with it every exec, every
+// process probe and every other forward, none of which recover on their own.
+// The port is the only part of a paused session reachable from outside, so
+// it is the only way in for that damage. Refusing costs a caller one failed
+// connection; tunnelling costs the whole box.
+func (i *instance) forwardSSH() (*ssh.Client, error) {
+	i.sshMu.Lock()
+	defer i.sshMu.Unlock()
+	if i.paused {
+		return nil, errors.New("sandbox is paused")
+	}
+	if i.ssh == nil {
+		return nil, errors.New("sandbox has no connection to the guest")
+	}
+	return i.ssh, nil
+}
+
+func (i *instance) setPaused(v bool) {
+	i.sshMu.Lock()
+	defer i.sshMu.Unlock()
+	i.paused = v
+}
+
+// Pause suspends the guest's vCPUs. Nothing inside runs until Resume.
+//
+// The forwarding gate closes before the vCPUs stop, not after: a connection
+// that slips through in between is one written into a frozen guest, which is
+// exactly what the gate exists to prevent.
+func (i *instance) Pause(ctx context.Context) error {
+	i.setPaused(true)
+	if err := i.handle.pause(ctx); err != nil {
+		i.setPaused(false)
+		return err
+	}
+	return nil
+}
 
 // Resume restarts a paused guest, and is a no-op on a running one.
-func (i *instance) Resume(ctx context.Context) error { return i.handle.resume(ctx) }
+//
+// It re-establishes the SSH connection if the old one did not survive. A
+// pause can outlive its connection — the host may have decided the socket
+// was dead while the guest could not answer — and nothing else in an
+// instance's life dials the guest again, so a resume that skipped this would
+// hand back a box that boots, reports itself ready, and cannot be reached.
+func (i *instance) Resume(ctx context.Context) error {
+	if err := i.handle.resume(ctx); err != nil {
+		return err
+	}
+	if err := i.reconnect(ctx); err != nil {
+		return err
+	}
+	i.setPaused(false)
+	return nil
+}
+
+// reconnect keeps the existing connection when it still works and dials a
+// new one when it does not. The guest kept running from its own point of
+// view, so nothing inside it is re-created here: the firewall latch, the
+// toolchain and every managed process are guest state and stay as they were.
+func (i *instance) reconnect(ctx context.Context) error {
+	old := i.client()
+	if old != nil {
+		probeCtx, cancel := context.WithTimeout(ctx, sshProbeTimeout)
+		alive := probeAlive(probeCtx, old)
+		cancel()
+		if alive {
+			return nil
+		}
+		i.logf("Connection to the guest did not survive the pause; reconnecting…")
+		old.Close()
+	}
+	dialCtx, cancel := context.WithTimeout(ctx, reconnectTimeout)
+	defer cancel()
+	client, err := i.handle.dialGuest(dialCtx, i.signer, i.logf)
+	if err != nil {
+		return fmt.Errorf("reconnecting to the guest after resume: %w", err)
+	}
+	i.sshMu.Lock()
+	i.ssh = client
+	i.sshMu.Unlock()
+	return nil
+}
+
+// probeAlive reports whether c still answers, within ctx's budget.
+//
+// The probe runs in its own goroutine because opening an SSH channel is not
+// context-aware: on a connection the host has not yet given up on, the
+// request goes out and nothing replies until TCP exhausts its retransmits
+// minutes later. The answer then is "re-dial" either way, so waiting for it
+// would only make the resume slower. The goroutine finishes on its own when
+// the call finally returns, and its channel is buffered so it never blocks.
+func probeAlive(ctx context.Context, c *ssh.Client) bool {
+	done := make(chan bool, 1)
+	go func() {
+		code, err := runScript(ctx, c, "true", nil, nil)
+		done <- err == nil && code == 0
+	}()
+	select {
+	case ok := <-done:
+		return ok
+	case <-ctx.Done():
+		return false
+	}
+}
 
 // Close stops the VM. A persistent instance keeps its state dir — that
 // directory is the environment, and a later Create re-attaches to it.
@@ -387,13 +531,14 @@ func (i *instance) Close(ctx context.Context) error {
 	// cache before the power goes away. Best-effort and bounded — a wedged
 	// guest must not block teardown, and the ACPI stop below plus ext4's
 	// journal are the real safety net.
-	if i.persist && i.ssh != nil {
+	client := i.client()
+	if i.persist && client != nil {
 		syncCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
-		runScript(syncCtx, i.ssh, "sync", nil, nil)
+		runScript(syncCtx, client, "sync", nil, nil)
 		cancel()
 	}
-	if i.ssh != nil {
-		i.ssh.Close()
+	if client != nil {
+		client.Close()
 	}
 	i.handle.stop()
 	if i.persist {

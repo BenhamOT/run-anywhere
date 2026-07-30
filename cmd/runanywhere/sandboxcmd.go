@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -33,11 +34,37 @@ Usage:
                                     manager (needs a session approved with --registries)
   runanywhere sandbox logs <name> [-n lines]
   runanywhere sandbox list [--json]
+  runanywhere sandbox process <subcommand>
+                                    long-running processes inside a session:
+                                    start, stop, list, logs (see below)
   runanywhere sandbox pause <name>  suspend the guest; nothing runs until resume
   runanywhere sandbox resume <name> bring a paused or stopped environment back
   runanywhere sandbox stop <name>   stop it (a --persist environment keeps its disk)
   runanywhere sandbox destroy <name>
                                     stop it and delete its disk and workspace
+
+The words after -- are one command's argv, not a line of shell source:
+they are passed through as given, so quoting survives and nothing is
+re-split. Ask for a shell when you want shell syntax —
+
+  runanywhere sandbox exec work -- python3 -c 'print(40+2)'
+  runanywhere sandbox exec work -- sh -c 'cd /app && pytest -q | tail -5'
+
+An exec runs a command and waits for it to end. Something meant to keep
+running — a dev server, a worker — is a process instead:
+
+  runanywhere sandbox process start <session> <process> [--ready-port N] [--autostart] -- <command...>
+  runanywhere sandbox process stop <session> <process>
+  runanywhere sandbox process start <session> <process>   (start it again by name)
+  runanywhere sandbox process list <session> [--json]
+  runanywhere sandbox process logs <session> <process> [-n lines]
+
+A process gets a name, its own log inside the guest, a status the guest is
+asked for, and an off switch. It never sits in the exec queue, and a session
+with one running does not idle out. --ready-port waits for it to listen
+before returning; --autostart runs it again on every boot of a --persist
+environment. It grants nothing an exec did not already: same
+policy, same egress, same secrets, same mount.
 
 The positional argument is optional: a local dir is mounted read-write at
 /app; a GitHub URL is fetched (tarball, no git needed) to a local cache
@@ -99,6 +126,8 @@ func cmdSandbox(ctx context.Context, args []string) error {
 		return cmdSandboxLogs(args[1:])
 	case "list":
 		return cmdSandboxList(args[1:])
+	case "process", "processes":
+		return cmdSandboxProcess(ctx, args[1:])
 	case "pause":
 		return cmdSandboxPause(args[1:])
 	case "resume":
@@ -225,40 +254,84 @@ type sessionPreflight struct {
 	StartCommand string `json:"start_command"`
 }
 
+// sortedKeys gives a map's keys in a stable order, so anything rendered from
+// a map reads the same on every run.
+func sortedKeys(m map[string]string) []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return keys
+}
+
+// makeSessionPreflight renders the approval summary, its digest, and the
+// command that boots exactly the session just described.
+//
+// "Exactly" is the whole job. The command is built as an argv and quoted on
+// the way out (session.ShellCommand), because a repo dir or a --setenv value
+// may contain spaces; and it must carry every flag the summary reflects, not
+// only the grant-bearing ones. Those are separate failure modes and both have
+// bitten: omitting a non-grant knob like --idle boots a session that stops
+// itself after 30m when the human just read "no timeout", and omitting
+// --setenv — which IS in the digest, though it is not a grant and not in
+// ZeroGrant — prints a command whose own --approved value it cannot produce,
+// so start refuses outright.
+//
+// The rule: a flag belongs here if it can change what Render() says or what
+// Digest() covers. Adding a spec field means asking both questions.
 func makeSessionPreflight(spec session.Spec) sessionPreflight {
-	flags := []string{"--name " + spec.Name}
+	argv := []string{"runanywhere", "sandbox", "start", "--name", spec.Name}
+	add := func(words ...string) { argv = append(argv, words...) }
+
 	if len(spec.AllowHosts) > 0 {
-		flags = append(flags, "--allow "+strings.Join(spec.AllowHosts, ","))
+		add("--allow", strings.Join(spec.AllowHosts, ","))
 	}
 	if spec.AllowRegistries {
-		flags = append(flags, "--registries")
+		add("--registries")
 	}
 	if spec.Runtime != "" {
-		flags = append(flags, "--runtime "+spec.Runtime)
+		add("--runtime", spec.Runtime)
 	}
 	for _, p := range spec.Packages {
-		flags = append(flags, "--pkg "+p)
+		add("--pkg", p)
 	}
 	for _, c := range spec.Capabilities {
-		flags = append(flags, "--capability "+c)
+		add("--capability", c)
 	}
 	if spec.Persist {
-		flags = append(flags, "--persist")
+		add("--persist")
 	}
 	for _, p := range spec.ForwardPorts {
-		flags = append(flags, fmt.Sprintf("--forward %d", p))
+		add("--forward", strconv.Itoa(p))
 	}
 	for _, s := range spec.SecretNames {
-		flags = append(flags, "--secret "+s)
+		add("--secret", s)
+	}
+	// Sorted, because Go map order is random and a command line that
+	// reshuffles between two runs of the same preflight looks to a human
+	// like the policy moved. Render sorts these keys for the same reason.
+	for _, k := range sortedKeys(spec.SetEnv) {
+		add("--setenv", k+"="+spec.SetEnv[k])
+	}
+	// The lifecycle knobs grant nothing and stay out of the digest, but they
+	// are on the approval screen, so a command that drops them describes one
+	// session and boots another. Emitted only when they differ from the
+	// default, so the common case stays short.
+	if idle := spec.Idle(); idle != session.DefaultIdle {
+		add("--idle", idle.String())
+	}
+	if maxAge := spec.MaxAge(); maxAge > 0 {
+		add("--max-age", maxAge.String())
 	}
 	// Zero-grant specs need no digest on start; everything else does.
 	if !spec.ZeroGrant() {
-		flags = append(flags, "--approved="+spec.Digest())
+		add("--approved=" + spec.Digest())
 	}
-	cmd := "runanywhere sandbox start " + strings.Join(flags, " ")
 	if spec.RepoDir != "" {
-		cmd += " " + spec.RepoDir
+		add(spec.RepoDir)
 	}
+	cmd := session.ShellCommand(argv)
 	return sessionPreflight{
 		Spec:         spec,
 		Digest:       spec.Digest(),
@@ -417,7 +490,7 @@ func cmdSandboxExec(ctx context.Context, args []string) error {
 	if len(args) < 2 {
 		return fmt.Errorf("usage: runanywhere sandbox exec <name> -- <command...>")
 	}
-	name, shell := args[0], strings.Join(args[1:], " ")
+	name, shell := args[0], session.ShellCommand(args[1:])
 	root, err := session.DefaultRoot()
 	if err != nil {
 		return err
@@ -455,6 +528,209 @@ func cmdSandboxInstall(ctx context.Context, args []string) error {
 		return exitCodeError{code}
 	}
 	return nil
+}
+
+const processUsage = `runanywhere sandbox process — long-running processes inside a session.
+
+Usage:
+  runanywhere sandbox process start <session> <process> [--ready-port N]
+                                    [--autostart] -- <command...>
+                                    start it, or start a known one again by name
+  runanywhere sandbox process stop <session> <process>
+  runanywhere sandbox process list <session> [--json]
+  runanywhere sandbox process logs <session> <process> [-n lines]
+
+A process is what an exec cannot be: it is meant to keep running. It gets a
+name, its own log inside the guest, a status the guest is asked for, and an
+off switch — and it stays out of the session's exec queue, so commands still
+run against it. A session with a process running does not idle out.
+
+The words after -- are one command's argv, not a line of shell source —
+quoting survives, and shell syntax means asking for a shell:
+
+  … process start work web -- uv run uvicorn app:app --port 8000
+  … process start work web -- sh -c 'cd /app && exec ./serve.sh'
+
+--ready-port N waits for the guest to be listening on N before reporting
+success, so "start the server, then curl it" does not race the bind.
+
+Starting a process the session already knows, by name and with no
+command, restores what was recorded: its command line, its --ready-port
+and its --autostart. Say --autostart=false to switch autostart off.
+
+--autostart records it to start again on every boot of a --persist
+environment, so "resume" brings the work back and not just the box.
+
+It grants nothing: a process runs the commands an exec could already run,
+under the policy the human already approved.
+`
+
+// cmdSandboxProcess dispatches the managed-process subcommands.
+func cmdSandboxProcess(ctx context.Context, args []string) error {
+	if len(args) == 0 {
+		fmt.Fprint(os.Stderr, processUsage)
+		return fmt.Errorf("missing process subcommand")
+	}
+	switch args[0] {
+	case "start":
+		return cmdProcessStart(ctx, args[1:])
+	case "stop":
+		return cmdProcessStop(ctx, args[1:])
+	case "list", "ls":
+		return cmdProcessList(ctx, args[1:])
+	case "logs":
+		return cmdProcessLogs(ctx, args[1:])
+	case "help", "-h", "--help":
+		fmt.Print(processUsage)
+		return nil
+	default:
+		fmt.Fprint(os.Stderr, processUsage)
+		return fmt.Errorf("unknown process subcommand %q", args[0])
+	}
+}
+
+func cmdProcessStart(ctx context.Context, args []string) error {
+	fs := flag.NewFlagSet("sandbox process start", flag.ExitOnError)
+	autostart := fs.Bool("autostart", false, "start this process again on every boot of a --persist environment (omit to keep what a restarted process was recorded with; --autostart=false switches it off)")
+	readyPort := fs.Int("ready-port", 0, "guest port to wait for before reporting the process started (0 = don't wait)")
+	// Everything after `--` is the command line; the flags come before it.
+	var cmdWords []string
+	for i, a := range args {
+		if a == "--" {
+			args, cmdWords = args[:i], args[i+1:]
+			break
+		}
+	}
+	if err := fs.Parse(argsAfterPositionals(args, 2)); err != nil {
+		return err
+	}
+	if len(args) < 2 {
+		return fmt.Errorf("usage: runanywhere sandbox process start <session> <process> [--autostart] -- <command...>")
+	}
+	name, process := args[0], args[1]
+	root, err := session.DefaultRoot()
+	if err != nil {
+		return err
+	}
+	statuses, err := session.StartProcess(ctx, root, name, process, session.ShellCommand(cmdWords), explicitBool(fs, "autostart", autostart), *readyPort)
+	if err != nil {
+		return err
+	}
+	printProcesses(statuses)
+	fmt.Printf("\n  runanywhere sandbox process logs %s %s\n  runanywhere sandbox process stop %s %s\n",
+		name, process, name, process)
+	return nil
+}
+
+func cmdProcessStop(ctx context.Context, args []string) error {
+	if len(args) != 2 {
+		return fmt.Errorf("usage: runanywhere sandbox process stop <session> <process>")
+	}
+	root, err := session.DefaultRoot()
+	if err != nil {
+		return err
+	}
+	statuses, err := session.StopProcess(ctx, root, args[0], args[1])
+	if err != nil {
+		return err
+	}
+	printProcesses(statuses)
+	return nil
+}
+
+func cmdProcessList(ctx context.Context, args []string) error {
+	fs := flag.NewFlagSet("sandbox process list", flag.ExitOnError)
+	jsonOut := fs.Bool("json", false, "emit machine-readable JSON")
+	name, err := parseWithDir(fs, args, true)
+	if err != nil {
+		return fmt.Errorf("usage: runanywhere sandbox process list <session> [--json]: %w", err)
+	}
+	root, err := session.DefaultRoot()
+	if err != nil {
+		return err
+	}
+	statuses, err := session.ListProcesses(ctx, root, name)
+	if err != nil {
+		return err
+	}
+	if *jsonOut {
+		if statuses == nil {
+			statuses = []session.ProcessStatus{}
+		}
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		return enc.Encode(statuses)
+	}
+	if len(statuses) == 0 {
+		fmt.Printf("No processes in session %q.\n", name)
+		return nil
+	}
+	printProcesses(statuses)
+	return nil
+}
+
+func cmdProcessLogs(ctx context.Context, args []string) error {
+	fs := flag.NewFlagSet("sandbox process logs", flag.ExitOnError)
+	n := fs.Int("n", 200, "trailing lines to show")
+	if err := fs.Parse(argsAfterPositionals(args, 2)); err != nil {
+		return err
+	}
+	if len(args) < 2 {
+		return fmt.Errorf("usage: runanywhere sandbox process logs <session> <process> [-n lines]")
+	}
+	root, err := session.DefaultRoot()
+	if err != nil {
+		return err
+	}
+	out, err := session.ProcessLogs(ctx, root, args[0], args[1], *n)
+	if err != nil {
+		return err
+	}
+	fmt.Print(out)
+	if !strings.HasSuffix(out, "\n") {
+		fmt.Println()
+	}
+	return nil
+}
+
+// explicitBool returns v only when the named bool flag was actually typed,
+// and nil when it was left out.
+//
+// A bool flag conflates "absent" with "false", which is fine for a flag that
+// only ever turns something on for one command. It is wrong for one that
+// edits a stored setting: `process start work web` with no --autostart is a
+// restart that means nothing about autostart, and passing its false through
+// would silently un-arm a replay the human agreed to. flag.Visit walks only
+// the flags that were set, which is the whole distinction.
+func explicitBool(fs *flag.FlagSet, name string, v *bool) *bool {
+	var set *bool
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == name {
+			set = v
+		}
+	})
+	return set
+}
+
+// argsAfterPositionals returns the flag arguments that follow n positional
+// ones, so `process start work web --autostart` parses without the flag
+// package stopping at the first positional.
+func argsAfterPositionals(args []string, n int) []string {
+	if len(args) <= n {
+		return nil
+	}
+	return args[n:]
+}
+
+func printProcesses(statuses []session.ProcessStatus) {
+	for _, p := range statuses {
+		line := fmt.Sprintf("%-16s %-8s %s", p.Name, p.State, p.Command)
+		if p.Autostart {
+			line += "  (autostart)"
+		}
+		fmt.Println(line)
+		fmt.Printf("%-16s log: %s\n", "", p.LogPath)
+	}
 }
 
 func cmdSandboxLogs(args []string) error {
@@ -521,11 +797,21 @@ func cmdSandboxList(args []string) error {
 				line += " " + humanBytes(b)
 			}
 		}
+		if n := len(in.State.Processes); n > 0 {
+			line += fmt.Sprintf("  %d process(es)", n)
+		}
 		switch in.Live {
 		case "dead":
 			line += "  (stale — `runanywhere sandbox stop " + name + "` cleans up)"
 		case "stopped", "paused":
-			line += "  (`runanywhere sandbox resume " + name + "` to bring it back)"
+			// Why it is off is the first question anyone asks of a box that
+			// was supposed to be running something.
+			if r := in.State.StopReason; r != "" {
+				line += "  (stopped: " + r + ";"
+			} else {
+				line += "  ("
+			}
+			line += " `runanywhere sandbox resume " + name + "` to bring it back)"
 		}
 		fmt.Println(line)
 	}

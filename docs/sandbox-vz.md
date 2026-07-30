@@ -25,6 +25,42 @@ project's hard constraint). This is the only real backend so far;
    guest that lands on a new address is followed instead of stranding the
    boot on a stale one.
 
+## The exec path (sshutil.go)
+
+Two things about running a command in the guest are load-bearing, because
+both were wrong in ways that broke "start the dev server, then curl it".
+
+**A command is finished when the guest says its exit status is.**
+`runGuest` drives the SSH channel directly rather than using
+`ssh.Session.Wait`, which returns only once the stdout/stderr copies have
+also finished — and those end at channel EOF, which the guest sends only
+when the *last holder of the channel's pipes* lets go. A backgrounded
+process that inherited them (a dev server; anything under `uv run`, whose
+wrapper shell stays blocked in `wait()`) therefore decided when the
+foreground command had "finished", and an exec that never returned held the
+session's whole exec queue for as long as that process lived. Now the exit
+status ends the command; output still in flight gets a drain that restarts
+on every write and gives up after `outputDrainGrace` (500 ms) of silence,
+after which the writers are detached so nothing can write to a caller that
+has already been told the command ended.
+
+**Each exec runs in a session of its own.** `buildScript` wraps the
+caller's command line in `setsid -w` and has it record its session leader's
+pid under `/tmp/runanywhere-exec/`. `-w` keeps the exit status meaningful
+(setsid waits and exits with the payload's status). The pid file is what a
+cancelled exec is reaped with: sshd signals only the process it forked, so
+before this a cancelled exec left an orphaned `bash → uv → server` tree
+behind every time — harmless for an ephemeral VM, cumulative in a
+`--persist` box an agent lives in for weeks. On cancel the backend sends
+SIGKILL on the channel and then kills the recorded session
+(`kill -KILL -<sid>`, `pkill -s`), guarded by a check that the pid is still
+a session leader so a recycled pid cannot be hit by mistake. A guest
+without `setsid` still runs the command; only the reaping is lost.
+
+`Exec` is safe to call concurrently — the session daemon deliberately runs
+its process-liveness probes and log tails alongside the command in its
+queue — so the one-way firewall latch is taken under a mutex.
+
 ## Persistent instances (`Spec.StateDir`)
 
 A spec that names a `StateDir` owns that directory: the instance is built
@@ -60,9 +96,41 @@ address).
 
 `Close` runs `sync` in the guest before the polite-ACPI stop, since the
 disk is about to outlive the process. `Pause`/`Resume` map to
-Virtualization.framework's own — vCPUs suspended, memory kept, SSH
-control channel intact (nothing is closed, and neither end sends while
-the guest is frozen), so resume needs no reboot.
+Virtualization.framework's own — vCPUs suspended, memory kept — so resume
+needs no reboot.
+
+### Pausing without losing the connection
+
+The instance holds exactly one SSH connection, and every exec, liveness
+probe and forwarded port rides it. A pause used to be assumed harmless to
+it ("neither end sends anything while the guest is frozen"), which is true
+only while nothing touches the box — and a **forwarded port is reachable
+from outside the whole time the guest is stopped**. A browser tab left open
+on `localhost:8080` is enough. Tunnelling such a connection writes into a
+guest that cannot acknowledge anything; the host retransmits, gives up
+after a couple of minutes, and the connection every other part of the
+session depends on is gone. Because the host listener stays open, the
+symptom is a port that accepts and instantly resets — a broken server, not
+a broken tunnel — and nothing recovered on its own, since `dialGuest` ran
+once at boot and never again.
+
+Two halves fix it, and both are needed:
+
+- **`Pause` closes a gate before the vCPUs stop** (`instance.forwardSSH`).
+  A forwarder asks for the connection per accepted connection instead of
+  capturing one, and while paused it is refused. The listener deliberately
+  stays open: closing it would surrender the host address to whatever grabs
+  the port next, and the address a caller was handed has to survive the
+  pause. A caller therefore sees a fast refusal rather than a hang.
+- **`Resume` re-dials if the connection did not survive** (`reconnect`).
+  It probes the old one first (`true`, 5s) and keeps it when it answers;
+  otherwise it dials again with the instance's stored signer. Nothing
+  inside the guest is re-created — it never rebooted, so the firewall
+  latch, the toolchain and every managed process are exactly as they were.
+
+`selftest`'s persistence case does the whole sequence on a real VM:
+server in the guest, forward, pause, connect through the forward, resume,
+and serve again on the same address.
 
 **Checkpointing to disk** (`SaveMachineStateToPath`) is not implemented.
 A persistent instance logs Apple's own

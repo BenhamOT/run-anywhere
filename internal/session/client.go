@@ -147,6 +147,98 @@ func stream(ctx context.Context, root, name string, req request, stdout, stderr 
 	}
 }
 
+// StartProcess launches a named, supervised process inside the session and
+// records it. command may be empty for a process the session already knows,
+// which is what makes stop/start an on/off switch rather than a re-typing
+// exercise. readyPort (0 = none) is a guest port to wait for before reporting
+// that it started — so "start the server, then curl it" does not race the
+// bind.
+//
+// autostart marks it to run again on every boot of the environment, and is a
+// pointer because a caller can decline to have an opinion: nil keeps whatever
+// the process was recorded with, so restarting one by name does not silently
+// switch off a setting the human was asked about. Pass a false to turn it off
+// on purpose.
+//
+// The process runs under the session's approved policy, like any exec — it
+// grants nothing new — but unlike an exec it has a name, a log of its own, a
+// status, and a stop.
+func StartProcess(ctx context.Context, root, name, process, command string, autostart *bool, readyPort int) ([]ProcessStatus, error) {
+	return processOp(ctx, root, name, request{
+		Op: "start_process", Process: process, Shell: command,
+		Autostart: autostart, ReadyPort: readyPort,
+	}, 3*time.Minute)
+}
+
+// StopProcess takes a managed process down and records that it was
+// deliberate, so it stays down across a resume even if it autostarts.
+func StopProcess(ctx context.Context, root, name, process string) ([]ProcessStatus, error) {
+	return processOp(ctx, root, name, request{Op: "stop_process", Process: process}, 3*time.Minute)
+}
+
+// ListProcesses reports every managed process the session knows about, each
+// with a state probed from the guest rather than remembered from a pid.
+func ListProcesses(ctx context.Context, root, name string) ([]ProcessStatus, error) {
+	return processOp(ctx, root, name, request{Op: "list_processes"}, time.Minute)
+}
+
+// ProcessLogs returns the tail of one process's own log — not the session
+// transcript, which interleaves every command.
+func ProcessLogs(ctx context.Context, root, name, process string, lines int) (string, error) {
+	conn, err := dial(root, name)
+	if err != nil {
+		return "", err
+	}
+	defer conn.Close()
+	conn.SetDeadline(time.Now().Add(time.Minute))
+	if err := json.NewEncoder(conn).Encode(request{Op: "process_logs", Process: process, Lines: lines}); err != nil {
+		return "", err
+	}
+	var f frame
+	if err := json.NewDecoder(conn).Decode(&f); err != nil {
+		return "", err
+	}
+	if f.Error != "" {
+		return "", fmt.Errorf("session %s: %s", name, f.Error)
+	}
+	return string(f.Data), nil
+}
+
+// processOp does one request/response round-trip for the process ops. The
+// deadline is generous because a launch waits for the process to prove it
+// stayed up, and a stop waits for it to go down.
+func processOp(ctx context.Context, root, name string, req request, timeout time.Duration) ([]ProcessStatus, error) {
+	conn, err := dial(root, name)
+	if err != nil {
+		return nil, err
+	}
+	defer conn.Close()
+	done := make(chan struct{})
+	defer close(done)
+	go func() {
+		select {
+		case <-ctx.Done():
+			conn.Close()
+		case <-done:
+		}
+	}()
+	conn.SetDeadline(time.Now().Add(timeout))
+	if err := json.NewEncoder(conn).Encode(req); err != nil {
+		return nil, err
+	}
+	var f frame
+	if err := json.NewDecoder(conn).Decode(&f); err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return nil, err
+	}
+	if f.Error != "" {
+		return nil, fmt.Errorf("session %s: %s", name, f.Error)
+	}
+	return f.Processes, nil
+}
+
 // fileOp does a one-frame request/response round-trip for the file ops.
 func fileOp(root, name string, req request) (*frame, error) {
 	conn, err := dial(root, name)

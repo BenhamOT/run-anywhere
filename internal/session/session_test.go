@@ -372,7 +372,9 @@ func startTestDaemon(t *testing.T, spec Spec) (root string, backend *sandboxtest
 // lets a test stop an environment and start it again over the same
 // durable state — the launcher's job, minus the detached process the
 // test binary cannot be.
-func startTestDaemonIn(t *testing.T, root string, spec Spec) *sandboxtest.Backend {
+// configure runs before the daemon boots, which is where a test that needs
+// the backend to behave like a guest (a process that stays up) installs it.
+func startTestDaemonIn(t *testing.T, root string, spec Spec, configure ...func(*sandboxtest.Backend)) *sandboxtest.Backend {
 	t.Helper()
 	if _, err := claim(root, spec); err != nil {
 		t.Fatal(err)
@@ -382,6 +384,9 @@ func startTestDaemonIn(t *testing.T, root string, spec Spec) *sandboxtest.Backen
 	os.WriteFile(LogPath(root, spec.Name), []byte("boot\n"), 0o600)
 
 	backend := sandboxtest.New()
+	for _, fn := range configure {
+		fn(backend)
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() { done <- RunDaemon(ctx, root, spec.Name, backend) }()
@@ -525,7 +530,7 @@ func TestDaemonStopTearsDown(t *testing.T) {
 	if err := Stop(context.Background(), root, "stopme"); err != nil {
 		t.Fatal(err)
 	}
-	if backend.Closed == 0 {
+	if backend.CloseCount() == 0 {
 		t.Error("stop did not close the sandbox instance")
 	}
 	if _, err := os.Stat(Dir(root, "stopme")); !os.IsNotExist(err) {
@@ -551,7 +556,7 @@ func TestDaemonIdleTimeout(t *testing.T) {
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
-	if backend.Closed == 0 {
+	if backend.CloseCount() == 0 {
 		t.Error("idle shutdown did not close the sandbox instance")
 	}
 }
@@ -737,7 +742,7 @@ func TestMaxAgeStopsSession(t *testing.T) {
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
-	if backend.Closed == 0 {
+	if backend.CloseCount() == 0 {
 		t.Error("max-age shutdown did not close the sandbox instance")
 	}
 }
@@ -828,7 +833,7 @@ func TestPersistentStopParksEnvironment(t *testing.T) {
 	if err := Stop(context.Background(), root, "box"); err != nil {
 		t.Fatal(err)
 	}
-	if backend.Closed == 0 {
+	if backend.CloseCount() == 0 {
 		t.Error("stop did not close the sandbox instance")
 	}
 
@@ -965,7 +970,7 @@ func TestDestroyRemovesEnvironment(t *testing.T) {
 	if err := Destroy(context.Background(), root, "box"); err != nil {
 		t.Fatal(err)
 	}
-	if backend.Closed == 0 {
+	if backend.CloseCount() == 0 {
 		t.Error("destroy did not close the sandbox instance")
 	}
 	if _, err := os.Stat(Dir(root, "box")); !os.IsNotExist(err) {
@@ -983,8 +988,8 @@ func TestPauseStopsExecAndResumeRestartsIt(t *testing.T) {
 	if _, err := Pause(root, "pausable"); err != nil {
 		t.Fatal(err)
 	}
-	if backend.Paused != 1 {
-		t.Errorf("backend.Paused = %d, want 1", backend.Paused)
+	if backend.PauseCount() != 1 {
+		t.Errorf("backend.Paused = %d, want 1", backend.PauseCount())
 	}
 	if st, err := Ping(root, "pausable"); err != nil || st.Status != StatusPaused {
 		t.Errorf("paused session reports status %v (%v), want %q", st, err, StatusPaused)
@@ -1001,8 +1006,8 @@ func TestPauseStopsExecAndResumeRestartsIt(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if backend.Resumed != 1 {
-		t.Errorf("backend.Resumed = %d, want 1", backend.Resumed)
+	if backend.ResumeCount() != 1 {
+		t.Errorf("backend.Resumed = %d, want 1", backend.ResumeCount())
 	}
 	if st.Status != StatusReady {
 		t.Errorf("resumed status = %q, want %q", st.Status, StatusReady)
@@ -1019,8 +1024,38 @@ func TestPauseStopsExecAndResumeRestartsIt(t *testing.T) {
 	if _, err := Pause(root, "pausable"); err != nil {
 		t.Fatal(err)
 	}
-	if backend.Paused != 2 {
-		t.Errorf("backend.Paused = %d, want 2 — a second pause should be a no-op", backend.Paused)
+	if backend.PauseCount() != 2 {
+		t.Errorf("backend.Paused = %d, want 2 — a second pause should be a no-op", backend.PauseCount())
+	}
+}
+
+// A pause can cost a backend its channel to the guest while the guest itself
+// is perfectly fine — touching a forwarded port during one used to be enough,
+// because the bytes went into a frozen VM and the host eventually abandoned
+// the connection. Nothing above the seam re-creates an instance, so resume is
+// the only repair the session layer has: it has to hand back a box that
+// works, not merely one that is no longer paused.
+func TestResumeRecoversABrokenGuestConnection(t *testing.T) {
+	spec := Spec{Name: "wedged", Runtime: "python3"}
+	root, backend := startTestDaemon(t, spec)
+
+	if _, err := Pause(root, "wedged"); err != nil {
+		t.Fatal(err)
+	}
+	backend.BreakTransport()
+
+	st, err := Resume(context.Background(), ResumeOptions{Root: root, Name: "wedged", Store: nullStore{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Status != StatusReady {
+		t.Errorf("resumed status = %q, want %q", st.Status, StatusReady)
+	}
+	if backend.TransportDown() {
+		t.Error("resume left the connection to the guest down — the session reports ready but nothing can reach it")
+	}
+	if code, err := Exec(context.Background(), root, "wedged", "echo hi", &bytes.Buffer{}, &bytes.Buffer{}); err != nil || code != 0 {
+		t.Errorf("exec after resume = %d, %v — the session did not actually recover", code, err)
 	}
 }
 

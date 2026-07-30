@@ -6,14 +6,18 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	"net"
 	"os"
 	"os/signal"
 	"path/filepath"
 	"strings"
 	"syscall"
+	"time"
 
 	"runanywhere/internal/egress"
 	"runanywhere/internal/egress/registry"
@@ -175,6 +179,10 @@ func cmdSelftest(ctx context.Context) error {
 	}
 	fmt.Println("Run phase: non-allowlisted host blocked.")
 
+	if err := selftestDetachedProcess(ctx, inst); err != nil {
+		return err
+	}
+
 	if err := selftestRegistryScope(ctx, backend); err != nil {
 		return err
 	}
@@ -183,7 +191,164 @@ func cmdSelftest(ctx context.Context) error {
 		return err
 	}
 
-	fmt.Println("Selftest passed: VM booted, repo mounted, exec + network policy + persistence verified.")
+	fmt.Println("Selftest passed: VM booted, repo mounted, exec + network policy + detached processes + persistence verified.")
+	return nil
+}
+
+// selftestDetachedProcess is the acceptance test for the exec that never
+// returned: a command that leaves something running behind it, holding the
+// SSH channel's stdout and stderr, must still finish when its FOREGROUND
+// command does. Before this was fixed the exec below returned only when the
+// background process exited — 60 seconds here, forever for a dev server — and
+// the session's exec queue was wedged behind it the whole time.
+//
+// It also checks the other half: the detached process survives (that is the
+// point of backgrounding it), and a cancelled exec leaves no tree behind.
+func selftestDetachedProcess(ctx context.Context, inst sandbox.Instance) error {
+	run := func(ctx context.Context, shell string, out io.Writer) (int, error) {
+		return inst.Exec(ctx, sandbox.Command{
+			Shell: shell, Phase: sandbox.PhaseRun,
+			Stdout: out, Stderr: out,
+		})
+	}
+
+	// No redirection: the backgrounded sleep inherits the channel's pipes,
+	// so the guest never sends EOF until it exits.
+	var out strings.Builder
+	started := time.Now()
+	execCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	code, err := run(execCtx, "sleep 60 & echo foreground-done", &out)
+	cancel()
+	elapsed := time.Since(started)
+	switch {
+	case err != nil || code != 0:
+		return fmt.Errorf("an exec that backgrounds a process should still succeed (status %d, err %v)", code, err)
+	case !strings.Contains(out.String(), "foreground-done"):
+		return fmt.Errorf("output of a backgrounding exec was lost: %q", out.String())
+	case elapsed > 20*time.Second:
+		return fmt.Errorf("exec took %s: it waited on the detached process instead of the command", elapsed)
+	}
+	fmt.Printf("Detached process: exec returned in %s while its background process kept the channel open.\n", elapsed.Round(time.Millisecond))
+
+	// The bracket keeps pgrep from matching the wrapper shell running this
+	// very check: the pattern `sleep [6]0` is not itself "sleep 60".
+	if code, err := run(ctx, "pgrep -f 'sleep [6]0' >/dev/null", nil); err != nil || code != 0 {
+		return fmt.Errorf("the detached process should still be running (status %d, err %v)", code, err)
+	}
+	fmt.Println("Detached process: it kept running after the exec returned.")
+
+	// A cancelled exec must take its whole tree with it, not leave an
+	// orphaned wrapper shell and children reparented to init.
+	killCtx, killCancel := context.WithTimeout(ctx, 3*time.Second)
+	run(killCtx, "sh -c 'sleep 300'", nil)
+	killCancel()
+	deadline := time.Now().Add(15 * time.Second)
+	for {
+		code, err := run(ctx, "pgrep -f 'sleep [3]00' >/dev/null", nil)
+		if err == nil && code != 0 {
+			fmt.Println("Cancelled exec: its process tree was reaped.")
+			return nil
+		}
+		if time.Now().After(deadline) {
+			run(ctx, "ps -eo pid,ppid,sid,stat,args | grep -v grep | grep '[s]leep 300'", os.Stdout)
+			return fmt.Errorf("a cancelled exec left its process tree running in the guest")
+		}
+		time.Sleep(500 * time.Millisecond)
+	}
+}
+
+// selftestPauseWithForward proves a paused box survives being poked through
+// its forwarded port, and serves again on the same address afterwards.
+//
+// A bare pause/resume proves very little: with nothing touching the guest,
+// the connection the instance holds simply idles through it. The forwarded
+// port is the interesting part, because it is the one piece of a paused
+// sandbox still reachable from outside — a browser tab left open on it is
+// enough. Tunnelling such a connection writes into a guest whose vCPUs are
+// stopped, nothing acknowledges it, and the host TCP stack eventually
+// abandons the connection that every exec, probe and forward depends on.
+// The listener stays open throughout, so the result looks like a broken
+// server rather than a broken tunnel.
+func selftestPauseWithForward(ctx context.Context, inst sandbox.Instance, exec func(sandbox.Instance, string) (int, error)) error {
+	const guestPort = 8111
+	// python3 is in the cloud image (cloud-init itself needs it), so this
+	// needs no toolchain. Redirection plus setsid keeps the server from
+	// holding the exec's channel open.
+	start := fmt.Sprintf("setsid sh -c 'exec python3 -m http.server %d' >/dev/null 2>&1 </dev/null &", guestPort)
+	if code, err := exec(inst, start); err != nil || code != 0 {
+		return fmt.Errorf("starting a server in the guest (status %d, err %v)", code, err)
+	}
+	ready := false
+	for deadline := time.Now().Add(30 * time.Second); time.Now().Before(deadline); {
+		if code, err := exec(inst, fmt.Sprintf("python3 -c 'import socket,sys; s=socket.socket(); sys.exit(s.connect_ex((\"127.0.0.1\",%d)))'", guestPort)); err == nil && code == 0 {
+			ready = true
+			break
+		}
+		time.Sleep(500 * time.Millisecond)
+	}
+	if !ready {
+		return fmt.Errorf("the guest server never bound port %d", guestPort)
+	}
+
+	addr, err := inst.ForwardPort(ctx, guestPort)
+	if err != nil {
+		return fmt.Errorf("forwarding guest port %d: %w", guestPort, err)
+	}
+	if err := selftestProbeForward(addr, true); err != nil {
+		return fmt.Errorf("the forwarded port should serve before the pause: %w", err)
+	}
+
+	if err := inst.Pause(ctx); err != nil {
+		return fmt.Errorf("pausing the environment: %w", err)
+	}
+	// The poke that used to be fatal. It has to be refused, and refused
+	// promptly: a connection that hangs here is one being tunnelled into
+	// the frozen guest, which is the damage itself.
+	started := time.Now()
+	if err := selftestProbeForward(addr, false); err != nil {
+		return err
+	}
+	if elapsed := time.Since(started); elapsed > 10*time.Second {
+		return fmt.Errorf("a connection to a paused forward took %s to be refused: it was tunnelled into the frozen guest", elapsed.Round(time.Millisecond))
+	}
+	fmt.Println("Pause: a connection to the forwarded port was refused without reaching the frozen guest.")
+
+	if err := inst.Resume(ctx); err != nil {
+		return fmt.Errorf("resuming the environment: %w", err)
+	}
+	if code, err := exec(inst, "true"); err != nil || code != 0 {
+		return fmt.Errorf("exec after pause/resume should work (status %d, err %v)", code, err)
+	}
+	if err := selftestProbeForward(addr, true); err != nil {
+		return fmt.Errorf("the forwarded port should serve again after resume: %w", err)
+	}
+	fmt.Println("Persistence: pause + resume kept the guest and its forwarded port usable.")
+	return nil
+}
+
+// selftestProbeForward connects to a forwarded address and reports whether
+// something answered, checked against what the caller expected.
+func selftestProbeForward(addr string, wantServed bool) error {
+	conn, err := net.DialTimeout("tcp", addr, 15*time.Second)
+	if err != nil {
+		if wantServed {
+			return fmt.Errorf("dialling %s: %w", addr, err)
+		}
+		return nil // refused at connect is a fine way to say no
+	}
+	defer conn.Close()
+	conn.SetDeadline(time.Now().Add(15 * time.Second))
+	if _, err := io.WriteString(conn, "GET / HTTP/1.0\r\n\r\n"); err != nil && wantServed {
+		return fmt.Errorf("writing to %s: %w", addr, err)
+	}
+	body, _ := io.ReadAll(conn)
+	served := bytes.Contains(body, []byte("HTTP/"))
+	switch {
+	case wantServed && !served:
+		return fmt.Errorf("forward at %s returned %q, want an HTTP response", addr, body)
+	case !wantServed && served:
+		return fmt.Errorf("a paused forward served a response — the connection reached the frozen guest")
+	}
 	return nil
 }
 
@@ -225,20 +390,13 @@ func selftestPersistence(ctx context.Context, backend sandbox.Backend) error {
 	}
 
 	// Pause and resume before anything else: a suspended guest must come
-	// back with its SSH control channel intact, not need a reboot.
-	if err := inst.Pause(ctx); err != nil {
+	// back usable, not need a reboot. It is done through a forwarded port
+	// because that is what makes the check more than a formality — see
+	// selftestPauseWithForward.
+	if err := selftestPauseWithForward(ctx, inst, exec); err != nil {
 		inst.Close(context.WithoutCancel(ctx))
-		return fmt.Errorf("pausing the environment: %w", err)
+		return err
 	}
-	if err := inst.Resume(ctx); err != nil {
-		inst.Close(context.WithoutCancel(ctx))
-		return fmt.Errorf("resuming the environment: %w", err)
-	}
-	if code, err := exec(inst, "true"); err != nil || code != 0 {
-		inst.Close(context.WithoutCancel(ctx))
-		return fmt.Errorf("exec after pause/resume should work (status %d, err %v)", code, err)
-	}
-	fmt.Println("Persistence: pause + resume kept the guest usable.")
 
 	if code, err := exec(inst, "echo durable > $HOME/marker.txt && sync"); err != nil || code != 0 {
 		inst.Close(context.WithoutCancel(ctx))

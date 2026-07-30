@@ -256,9 +256,12 @@ func sessionTools() []tool {
 		},
 		{
 			name: "sandbox_exec",
-			description: "Run one shell command inside a running session (working dir /app, the mounted repo). Output and " +
-				"exit code come back in the result. The session's approved network policy applies; it cannot be widened here. " +
-				"Each exec is a fresh shell — exports do not persist between calls.",
+			description: "Run one shell command inside a running session (working dir /app, the mounted repo) and wait for it " +
+				"to finish. Output and exit code come back in the result. The session's approved network policy applies; it " +
+				"cannot be widened here. Each exec is a fresh shell — exports do not persist between calls. " +
+				"For anything meant to KEEP running — a dev server, a worker — use start_process instead of `nohup … &` here: " +
+				"a managed process gets a name, its own log, a status and a stop, stays out of this command queue, and keeps " +
+				"the session from idling out while it runs.",
 			schema: schema([]string{"name", "command"}, merge(nameProp(), map[string]any{
 				"command": map[string]any{"type": "string", "description": "Shell command line to run."},
 				"timeout_seconds": map[string]any{
@@ -342,8 +345,136 @@ func sessionTools() []tool {
 			},
 		},
 		{
+			name: "start_process",
+			description: "Start a long-running process inside a session — a dev server, a worker, anything meant to keep " +
+				"running after the call returns. This is the right tool for \"start the server, then curl it\": the process " +
+				"gets a name, its own log (process_logs), a status (list_processes) and an off switch (stop_process), it runs " +
+				"outside the session's command queue so sandbox_exec still works while it is up, and the session will not idle " +
+				"out while it runs. Returns once the process has proved it stayed up; if it exited immediately you get its log " +
+				"back instead. Grants nothing: it runs under the policy the human already approved, exactly like sandbox_exec. " +
+				"Call it with no command to start a process this session already knows by name.",
+			schema: schema([]string{"name", "process"}, merge(nameProp(), map[string]any{
+				"process": map[string]any{"type": "string", "description": "Name for the process (lowercase letters, digits, hyphens), e.g. \"web\"."},
+				"command": map[string]any{"type": "string", "description": "Shell command line to run, e.g. \"uv run uvicorn app.server:app --host 0.0.0.0 --port 8000\". Omit to restart a process this session already recorded."},
+				"ready_port": map[string]any{
+					"type":        "integer",
+					"description": "Guest port the process should end up listening on, e.g. 8000. When set, this tool waits for the port before reporting success, so a curl right after it does not race the server's bind. Highly recommended for servers.",
+				},
+				"autostart": map[string]any{
+					"type": "boolean",
+					"description": "Start this process again on every boot of a persist=true environment, so sandbox_resume brings the work back and not just the box. " +
+						"Ask the human before setting it: it means this command runs unattended every time the environment comes up. " +
+						"Omit it when restarting a process this session already recorded and its existing setting is kept; pass false to switch it off.",
+				},
+			})),
+			call: func(ctx context.Context, args json.RawMessage) (string, error) {
+				var a struct {
+					Name      string `json:"name"`
+					Process   string `json:"process"`
+					Command   string `json:"command"`
+					ReadyPort int    `json:"ready_port"`
+					// A pointer so an absent field stays absent: a model
+					// restarting a crashed process by name sends no
+					// autostart, and that must not read as "turn it off".
+					Autostart *bool `json:"autostart"`
+				}
+				if err := json.Unmarshal(args, &a); err != nil {
+					return "", err
+				}
+				r, err := root()
+				if err != nil {
+					return "", err
+				}
+				statuses, err := session.StartProcess(ctx, r, a.Name, a.Process, a.Command, a.Autostart, a.ReadyPort)
+				if err != nil {
+					return "", err
+				}
+				return fmt.Sprintf("Process %q is running in session %q.\n%s\nRead its output with process_logs; stop it with stop_process.",
+					a.Process, a.Name, renderProcesses(statuses)), nil
+			},
+		},
+		{
+			name: "stop_process",
+			description: "Stop a managed process. The record survives, so list_processes still shows it and start_process can " +
+				"bring it back by name — and a process stopped this way stays stopped when the environment is resumed, even if " +
+				"it was marked autostart.",
+			schema: schema([]string{"name", "process"}, merge(nameProp(), map[string]any{
+				"process": map[string]any{"type": "string", "description": "Process name."},
+			})),
+			call: func(ctx context.Context, args json.RawMessage) (string, error) {
+				var a struct {
+					Name    string `json:"name"`
+					Process string `json:"process"`
+				}
+				if err := json.Unmarshal(args, &a); err != nil {
+					return "", err
+				}
+				r, err := root()
+				if err != nil {
+					return "", err
+				}
+				statuses, err := session.StopProcess(ctx, r, a.Name, a.Process)
+				if err != nil {
+					return "", err
+				}
+				return fmt.Sprintf("Process %q stopped.\n%s", a.Process, renderProcesses(statuses)), nil
+			},
+		},
+		{
+			name: "list_processes",
+			description: "List a session's managed processes with their live state: running, stopped (on purpose) or exited " +
+				"(it went down on its own — check process_logs). The state is probed from inside the guest, not remembered, so " +
+				"it is true right now. Answers \"is it running?\" without spending a command on pgrep.",
+			schema: schema([]string{"name"}, nameProp()),
+			call: func(ctx context.Context, args json.RawMessage) (string, error) {
+				var a struct {
+					Name string `json:"name"`
+				}
+				if err := json.Unmarshal(args, &a); err != nil {
+					return "", err
+				}
+				r, err := root()
+				if err != nil {
+					return "", err
+				}
+				statuses, err := session.ListProcesses(ctx, r, a.Name)
+				if err != nil {
+					return "", err
+				}
+				if len(statuses) == 0 {
+					return fmt.Sprintf("No managed processes in session %q.", a.Name), nil
+				}
+				return renderProcesses(statuses), nil
+			},
+		},
+		{
+			name: "process_logs",
+			description: "Read the tail of one managed process's own log — its stdout and stderr, and nothing else. " +
+				"This is what sandbox_logs cannot give you: that is the daemon's transcript, with boot progress and every " +
+				"command interleaved. Use it when a process exited or is not behaving.",
+			schema: schema([]string{"name", "process"}, merge(nameProp(), map[string]any{
+				"process": map[string]any{"type": "string", "description": "Process name."},
+				"lines":   map[string]any{"type": "integer", "description": "Trailing lines to return. Default 200."},
+			})),
+			call: func(ctx context.Context, args json.RawMessage) (string, error) {
+				var a struct {
+					Name    string `json:"name"`
+					Process string `json:"process"`
+					Lines   int    `json:"lines"`
+				}
+				if err := json.Unmarshal(args, &a); err != nil {
+					return "", err
+				}
+				r, err := root()
+				if err != nil {
+					return "", err
+				}
+				return session.ProcessLogs(ctx, r, a.Name, a.Process, a.Lines)
+			},
+		},
+		{
 			name:        "sandbox_logs",
-			description: "Read the tail of a session's log: boot progress plus every command transcript.",
+			description: "Read the tail of a session's log: boot progress plus every command transcript. For one process's own output, use process_logs.",
 			schema: schema([]string{"name"}, merge(nameProp(), map[string]any{
 				"lines": map[string]any{"type": "integer", "description": "Trailing lines to return. Default 200; 0 = all."},
 			})),
@@ -681,6 +812,21 @@ func executeCode(ctx context.Context, root, runtimeName, code string, timeout ti
 		return "", err
 	}
 	return fmt.Sprintf("%s\n(exit code %d)", out.String(), exit), nil
+}
+
+// renderProcesses formats a process list for a tool result: what it is, what
+// it is doing right now, and where to read its output.
+func renderProcesses(statuses []session.ProcessStatus) string {
+	var b strings.Builder
+	for _, p := range statuses {
+		fmt.Fprintf(&b, "%s\t%s\t%s\n", p.Name, p.State, p.Command)
+		fmt.Fprintf(&b, "\tlog: %s", p.LogPath)
+		if p.Autostart {
+			b.WriteString("\tautostart: on every boot")
+		}
+		b.WriteString("\n")
+	}
+	return strings.TrimRight(b.String(), "\n")
 }
 
 // sanitizeName maps a runtime name onto the session-name alphabet

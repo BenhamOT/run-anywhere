@@ -36,9 +36,21 @@ type Instance interface {
 	// Pause suspends the sandbox without tearing it down: no guest code
 	// runs until Resume, and everything in memory is kept. Callers must
 	// not have a command in flight.
+	//
+	// A paused sandbox must not carry traffic. Whatever a backend uses to
+	// reach the guest, a forwarded port is still reachable from outside
+	// while the guest is frozen, and a backend that passes those bytes
+	// through is writing into something that cannot answer.
 	Pause(ctx context.Context) error
 	// Resume restarts a paused sandbox. Resuming a running sandbox is a
 	// no-op, so a caller that lost track of the state can always call it.
+	//
+	// It must return an instance that is actually usable again, rebuilding
+	// whatever the pause cost it. A transport to the guest can die while
+	// the guest cannot answer for itself, and no caller re-creates an
+	// instance to recover: for the session layer a resume is the whole
+	// repair, so a backend that returns a live VM it can no longer reach
+	// has reported success for a box nothing can use.
 	Resume(ctx context.Context) error
 	// Close tears the sandbox down. Mounted data dirs live on the host
 	// and survive; so does a StateDir, if the spec named one. Everything

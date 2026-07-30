@@ -109,7 +109,7 @@ re-attach path — `Create` always built fresh.
   — and `Destroy` is the only thing that deletes it. `State.Provisioned` lets a
   resume skip runtime setup and boot installs entirely.
 - **Pause / resume** on `sandbox.Instance`, the daemon protocol, the CLI and
-  MCP. Both are taken under `execMu` so a command in flight finishes first, and
+  MCP. Both are taken under the exec queue so a command in flight finishes first, and
   an exec against a paused session gets an actionable error rather than
   blocking on stopped vCPUs.
 - **`MaxAge` kept and re-read**: persistence does not relax it — the cap still

@@ -79,7 +79,8 @@ from the digest-covered list — the session's own policy, including a
 zero-grant deny-all, applies to everything after), forwards ports, then
 serves a JSON-lines protocol on the unix socket: one request per
 connection (`ping`, `exec`, `install`, `pause`, `resume`, `stop`,
-`write_file`, `read_file`, `list_files`), exec output streamed back as
+`write_file`, `read_file`, `list_files`, `start_process`, `stop_process`,
+`list_processes`, `process_logs`), exec output streamed back as
 base64 frames ending in a `done` frame with the exit code. A resumed
 environment skips provisioning entirely: `State.Provisioned` records what
 its disk already carries, so the runtime setup and boot-time installs run
@@ -99,23 +100,162 @@ strictly to the mount: absolute paths, `..`, and symlinks whose resolved
 target lies outside (guest code can plant those in `/app`) are refused
 by `hostPath`/`resolveUnder`, which resolve component by component.
 
+### Command lines and quoting (shell.go)
+
+A command crosses the socket as **one string**, because one string is what
+the guest's shell runs. That suits MCP, whose `command` argument is a shell
+command line by definition and is passed through verbatim. It does not suit
+a CLI, which is handed a real argv — everything after `--`.
+
+`ShellCommand(words)` is the adapter, and the only supported way to build a
+command line from argv. It quotes each word (via `shQuote`, the single
+escaping primitive, shared with the RunAnywhere-authored process scripts)
+so the guest shell splits the line back into exactly the words given.
+Words that contain nothing a shell could read as syntax are left bare, so
+transcripts and queue notices still read like the command someone typed
+rather than like an escaping bug.
+
+Joining argv with plain spaces instead — which `sandbox exec` and
+`process start` both did until this was fixed — does not fail, it silently
+runs a *different* command: `bash -c 'echo one; echo two'` flattens to the
+line `bash -c echo one; echo two`, which the shell reads as `bash -c echo`
+with `$0="one"` followed by two unrelated commands. The README's own
+`python3 -c 'print(40+2)'` example was a guest syntax error for the same
+reason. Anything reconstructing a command line from words belongs here;
+`shell_test.go` round-trips the result through a real `/bin/sh` rather than
+only asserting the string, because the property under test is what the
+shell does with it.
+
+The other caller is `makeSessionPreflight` in `cmd/runanywhere`, which
+prints the `sandbox start` command a human is handed after approving a
+summary. A repo dir or a `--setenv` value may contain spaces, so that
+command is built as an argv and quoted the same way — an approval screen
+whose command cannot be pasted is the same defect as one whose command
+boots a different session.
+
+### The exec queue
+
+One agent command at a time (`execQueue`, daemon.go): it keeps output
+coherent and the backend's provision→run firewall transition unraced.
+Queueing is legitimate — a real `pytest` run makes the next command wait —
+so the queue is not the fault; **being told nothing about it** was. A
+contended queue now sends the waiting client a notice naming what holds it
+and for how long (`another command is running in session "work" (started 4m
+ago: pytest -q)`) before it waits, so an agent that gives up on its own
+timeout still has something to report rather than an empty result. The wait
+itself is unbounded on purpose: any hard cap either breaks a legitimate long
+build or is too long to mean anything, and both surfaces already have their
+own cancellation (a disconnecting client cancels the guest command).
+
+Two things deliberately run **outside** the queue: a managed process's
+liveness probe and its log tail. "Is my process running?" is asked exactly
+when the queue is busy, and it must be answerable then. Both are
+RunAnywhere-authored, read-only, take no agent input beyond a validated
+process name, and reach no network — and the vz backend guards its firewall
+latch with a mutex so concurrent `Exec` calls cannot race it.
+
+## Managed processes (process.go)
+
+An `exec` runs a command and waits for it to end. A dev server, a worker, a
+scheduled job is the opposite — it is supposed to keep running — and hidden
+inside an exec as `nohup … &` it leaves nothing behind that knows it exists.
+A **managed process** is that record:
+
+- `start_process` launches it under `setsid`, stdin from `/dev/null`,
+  stdout/stderr to a log file of its own, and takes the exec queue only for
+  the launch. It waits a beat and probes before reporting success, so "it
+  started" and "it stayed up" are not confused; a process that exits
+  immediately comes back as an error carrying its log. `ReadyPort` adds the
+  third claim — "it is listening" — by waiting up to 30 s for the port, so
+  the loop this exists for (start the server, *then* curl it) does not race
+  the bind. A port that never opens is reported, and the process is left
+  running: it is running, and killing it would throw away the log that
+  explains it.
+- **State lives in `state.json`** (`State.Processes`): name, command line,
+  log path, whether it autostarts, and whether it was stopped on purpose. The
+  record outlives the daemon, which is what lets a resumed environment bring
+  its work back.
+- **A restart by name restores the recorded process.** `start` with no
+  command on a process the session already knows reuses its command line,
+  its `ReadyPort` *and* its `Autostart` — the caller is operating a switch,
+  not describing a new process. That is why the autostart argument is a
+  `*bool` all the way down (CLI `fs.Visit`, MCP field, `request.Autostart`):
+  a plain bool cannot separate "I said nothing" from "I said off", and until
+  2026-07-29 the second reading won, so a crashed server brought back by name
+  silently stopped coming back on the next boot. An explicit
+  `--autostart=false` / `"autostart": false` is how you switch it off.
+- **Liveness is always a probe, never a remembered pid.** The launcher writes
+  the process's session id to `/dev/shm/runanywhere-processes/<name>.pid` — a
+  tmpfs, so it cannot survive a reboot, the same reasoning as the daemon's
+  `flock` — and the probe additionally checks the pid is still a session
+  leader under its own number, which makes a recycled pid harmless. The log
+  goes the other way: `$HOME/.runanywhere/processes/<name>.log`, on the
+  guest's own disk (not the `/app` mount, for the same reason toolchain state
+  stays off it), so it survives a stop and answers "what happened before it
+  went down?" after a resume.
+- **States**: `running`, `stopped` (on purpose — and it stays that way across
+  a resume, which is what makes stop an off switch), `exited` (nobody stopped
+  it and it is gone: it crashed or finished), `unknown` (the box is paused, so
+  the probe has nothing to report).
+- `stop_process` signals the whole session — `kill -TERM -<sid>` then
+  `pkill -s`, escalating to KILL — so it reaches the children a server forks,
+  and keeps the record so `start_process` can bring it back by name alone.
+- **Autostart** replays a process on every boot (`startAutostartProcesses`,
+  run before the socket serves, so a resumed box is already serving when
+  `sandbox resume` returns).
+
+**A managed process is not a grant.** It runs the commands an exec could
+already run, under the same approved policy — same egress, same secrets, same
+mount, same phase — so nothing about it enters `ZeroGrant`, `Digest` or the
+flag lists. Autostart is the one place that needed a decision rather than a
+default: it means agent-authored code, written *after* approval, runs on
+every boot with no human present. It widens nothing, but it is a new fact
+about the environment, so it is (a) **opt-in per process**, (b) named on the
+approval screen of any persistent environment ("it can be given named
+long-running processes … any marked to autostart run again every time it
+boots"), and (c) logged by name on every boot that replays one. That is the
+same legibility-over-convenience call `--persist` made.
+
 ## Lifecycle
 
-- **Idle timeout** — no client activity for `Idle()` (default 30 min)
-  and the daemon tears the VM down and removes the session dir (a
-  persistent environment is parked instead — see below).
+- **Idle timeout** — `Idle()` (default 30 min) with **no client activity
+  and no managed process running** and the daemon tears the VM down and
+  removes the session dir (a persistent environment is parked instead —
+  see below). The second half matters: the timer used to measure client
+  contact alone, so a box quietly serving traffic on a forwarded port
+  looked exactly like an abandoned one and was stopped under the process
+  it existed to run. When the timer fires with work still in it, the
+  daemon says so in the session log and rearms. A failed probe keeps the
+  box up rather than killing a process that may well be alive — max-age
+  still caps it either way. A *paused* box is running nothing, so it idles
+  out as before.
 - **Max age** — `MaxAge()` > 0 caps total lifetime regardless of
   activity (default: none) — the ceiling on "agents can spin up VMs
-  freely". Persistence does not relax it: the cap still stops the box,
-  it just no longer destroys it.
+  freely". Persistence does not relax it, and neither does a running
+  process: a hard cap stays hard.
+- **Why it stopped** — every shutdown records `State.StopReason`
+  (`requested`, `idle`, `max-age`, `terminated`), which `sandbox list`
+  prints. For an environment whose job was to keep something running,
+  "why is my thing off?" is the first question, and it should not need a
+  log grep.
 - **Clean stop** — `stop` op; daemon closes the instance and removes its
   dir entirely. Nothing survives a cleanly stopped session (sessions
   have no data mounts; the repo dir — or the scratch workspace, deleted
   with the session dir — is the only shared state).
 - **Pause / resume** — `pause` suspends the guest's vCPUs (nothing runs,
-  nothing is lost) and `resume` restarts it, both taken under `execMu` so
+  nothing is lost) and `resume` restarts it, both taken under the exec queue so
   a command in flight finishes first. An exec against a paused session
-  gets an actionable error rather than blocking on stopped vCPUs.
+  gets an actionable error rather than blocking on stopped vCPUs, and so do
+  installs, process start/stop and process logs.
+  A **forwarded port** is the one part of a paused session still reachable
+  from outside, and it sits below this layer in the backend, so the daemon's
+  paused flag cannot guard it — the backend does (`docs/sandbox-vz.md`). It
+  matters because a connection tunnelled into a frozen guest used to destroy
+  the backend's connection to it, taking every exec and probe with it and
+  leaving a session that reported `ready` and answered nothing. Resume is the
+  session layer's only repair for that, which is why
+  `sandbox.Instance.Resume` is required to hand back a usable instance
+  rather than merely an unpaused one.
 - **Crash** — the state dir remains; `List` reports it `dead`, `Stop`
   reaps it, and `Start` on the same name reclaims it. A persistent
   environment is never reaped this way: `Stop` marks it `stopped` and
@@ -141,7 +281,9 @@ guest disk lives in `<root>/<name>/vm` and outlives every stop.
   daemon, which hands the backend the same `StateDir`). It takes no spec
   — the policy is the one already recorded, so a resume cannot widen what
   a human approved. Secrets are resolved again on every boot; values were
-  never on disk.
+  never on disk. **Managed processes come back with it**: `claim()` carries
+  the recorded list across, and the daemon replays the ones marked
+  autostart that were not stopped on purpose.
 - **The disk is bound to its approval digest.** `State.Digest` records
   the digest the environment was created under, and `claim()` refuses a
   start whose spec digests differently — with an error naming
@@ -165,6 +307,13 @@ guest disk lives in `<root>/<name>/vm` and outlives every stop.
 - A zero-grant session can never be escalated after start; an agent
   that wants network or secrets must preflight a new spec and get it
   approved.
+- A command line built from argv goes through `ShellCommand` (shell.go),
+  never `strings.Join(words, " ")`. The failure mode of joining is not a
+  refused command but a *different* one, executed silently under the
+  approved policy — the sandbox runs what it was told, so being told the
+  wrong thing is the whole bug. Quoting is also implemented exactly once
+  (`shQuote`): a second copy is how one caller ends up weaker than
+  another.
 - Durable guest state is bound to the digest that created it. A
   persistent environment records its approved digest and only that policy
   can re-attach; anything else is refused rather than re-approved, so
@@ -184,8 +333,23 @@ guest disk lives in `<root>/<name>/vm` and outlives every stop.
   dies, and locks never survive a reboot, so both the pid-reuse and the
   restart cases are right by construction. The pid probe survives only as
   a fallback for when the lock cannot be consulted, and as diagnostics.
-- One exec at a time per session (`execMu`): keeps output coherent and
-  the vz backend's install→run firewall transition unraced.
+- One agent command at a time per session (`execQueue`): keeps output
+  coherent and the vz backend's install→run firewall transition unraced.
+  A caller that has to wait is told what it is waiting for. The only
+  commands outside the queue are RunAnywhere's own read-only control
+  probes (process liveness, process log tail).
+- An exec finishes when its **foreground command** does. A process it
+  leaves running cannot hold it open, cannot decide when it "finished",
+  and cannot wedge the queue behind it (see [sandbox/vz](sandbox-vz.md)
+  for the mechanism). What that process *can* do is outlive the exec —
+  which is why the right way to start one is `start_process`, not a
+  `nohup` an agent has to remember the shape of.
+- A managed process grants nothing. It is absent from `ZeroGrant`,
+  `Digest` and `Render`'s grant lines by design, because it can reach
+  nothing an exec could not. The one thing it changed on the approval
+  screen is what a *persistent* environment means: it can be given work
+  that runs on every boot, and the idle line no longer promises a stop
+  after 30 minutes flat.
 - `state.json` writes are atomic (tmp + rename) so polling clients never
   see partial state.
 

@@ -13,6 +13,10 @@ parts (daemon, lifecycle, policy) live there, protocol-agnostic.
 | `preflight` | `Spec.Render()` + `Spec.Digest()` — no side effects |
 | `sandbox_start` | digest check (waived for zero-grant), `session.ResolveSecrets`, `session.Start` |
 | `sandbox_exec` | `session.Exec` with a timeout and a 64 KB output tail |
+| `start_process` | `session.StartProcess` — a named long-running process (dev server, worker) |
+| `stop_process` | `session.StopProcess` — the off switch; the record survives |
+| `list_processes` | `session.ListProcesses` — state probed from inside the guest |
+| `process_logs` | `session.ProcessLogs` — one process's own output |
 | `install_packages` | `session.Install` — the runtime's package manager, refused by the daemon unless the session was approved with registries |
 | `sandbox_write_file` | `session.WriteFile` — workspace-relative, base64 for binary |
 | `sandbox_read_file` | `session.ReadFile` — binary comes back base64-marked |
@@ -64,6 +68,23 @@ weeks rather than rebuilding it per task. It is a grant too — a VM left
 on the operator's machine — so it rides the summary and the digest, and
 keeps `execute_code` out of durable environments by construction.
 
+## Processes vs execs
+
+`sandbox_exec` runs a command and waits for it to end; `start_process` is
+for the thing that is *supposed* to keep running. The tool descriptions
+say so explicitly, because the alternative an agent reaches for by habit —
+`nohup … &` inside an exec — is the shape that has no status, no log of
+its own, no stop, and nothing that brings it back after a resume. The
+process tools grant nothing: a managed process runs under the policy the
+human already approved, so they need no digest and never enter one. The
+exception the descriptions call out is `autostart`, which the model is
+told to ask about first: it means that command runs unattended on every
+boot of a persistent environment. It decodes into a `*bool` rather than a
+`bool` so that an omitted field means "no opinion": a model restarting a
+recorded process by name sends no `autostart`, and that must keep the
+setting a human approved rather than silently clearing it. `false` clears
+it on purpose.
+
 ## execute_code
 
 `execute_code(runtime, code)` is the code-interpreter shape MCP clients
@@ -83,8 +104,9 @@ Hand-rolled newline-delimited JSON-RPC 2.0 — `initialize`, `ping`,
 is a bad trade in a binary whose pitch is auditability. Tool failures
 are returned as `isError` results (the model can read and react), not
 protocol errors. Requests are handled sequentially; sandbox operations
-against one session are not safely concurrent anyway (`execMu` in the
-daemon is the real serializer).
+against one session are not safely concurrent anyway (the daemon's
+`execQueue` is the real serializer, and it now tells a waiting caller what
+it is queued behind instead of hanging silently).
 
 Secret values never travel over MCP: `sandbox_start` takes secret
 *names* and resolves values from the OS keychain / server environment on

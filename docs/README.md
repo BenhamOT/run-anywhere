@@ -33,10 +33,3 @@ What sessions are built from:
 capability-scoped agent environments ("Docker Desktop for agents"): the deeper
 work (per-API egress scoping, persistence, scope enforcement, a control-plane
 surface) beyond the shipped `internal/capability` slice.
-
-## Known issues
-
-[issue-detached-processes.md](issue-detached-processes.md) — a detached
-process (notably anything under `uv run`) can leave an exec never
-returning, wedging the session's `execMu` queue silently. Breaks the
-"start the dev server, then test it" loop.

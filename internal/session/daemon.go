@@ -26,7 +26,10 @@ import (
 // strictly to the workspace mount (the dir at /app) and answer with a
 // single Done frame carrying Data or Files.
 type request struct {
-	Op    string `json:"op"` // "ping", "exec", "install", "pause", "resume", "stop", "write_file", "read_file", "list_files"
+	// Op is "ping", "exec", "install", "pause", "resume", "stop",
+	// "write_file", "read_file", "list_files", "start_process",
+	// "stop_process", "list_processes", "process_logs".
+	Op    string `json:"op"`
 	Shell string `json:"shell,omitempty"`
 	// Packages is the package list for the install op.
 	Packages []string `json:"packages,omitempty"`
@@ -34,6 +37,19 @@ type request struct {
 	Path string `json:"path,omitempty"`
 	// Data is the content for write_file (base64 over the wire).
 	Data []byte `json:"data,omitempty"`
+	// Process names the managed process a process op acts on; Shell
+	// carries its command line on start_process.
+	Process string `json:"process,omitempty"`
+	// Autostart marks a managed process to be started again on every boot
+	// of its environment. Tri-state on purpose: nil is "the caller did not
+	// say", which on a restart-by-name means "keep what was recorded"
+	// rather than "off" — see startProcess.
+	Autostart *bool `json:"autostart,omitempty"`
+	// ReadyPort is the guest port start_process waits for before it
+	// reports the process started.
+	ReadyPort int `json:"ready_port,omitempty"`
+	// Lines bounds a process_logs reply.
+	Lines int `json:"lines,omitempty"`
 }
 
 type frame struct {
@@ -45,6 +61,8 @@ type frame struct {
 
 	// Files is a list_files reply.
 	Files []FileEntry `json:"files,omitempty"`
+	// Processes is a list_processes / start_process / stop_process reply.
+	Processes []ProcessStatus `json:"processes,omitempty"`
 
 	Done  bool   `json:"done,omitempty"`
 	Exit  int    `json:"exit,omitempty"`
@@ -225,10 +243,10 @@ func RunDaemon(ctx context.Context, root, name string, backend sandbox.Backend) 
 
 	st.Status = StatusReady
 	st.Stopped = time.Time{}
+	st.StopReason = ""
 	if err := SaveState(root, st); err != nil {
 		return fail(err)
 	}
-	fmt.Printf("[session %s] ready\n", name)
 
 	d := &daemon{
 		ctx:      ctx,
@@ -236,9 +254,16 @@ func RunDaemon(ctx context.Context, root, name string, backend sandbox.Backend) 
 		inst:     inst,
 		state:    st,
 		appDir:   appDir,
+		execs:    newExecQueue(),
 		activity: make(chan struct{}, 1),
 		stop:     make(chan struct{}),
 	}
+	// Whatever this environment is supposed to be running comes back before
+	// the socket does, so a resumed box is serving again by the time the
+	// client that resumed it gets an answer.
+	d.startAutostartProcesses()
+
+	fmt.Printf("[session %s] ready\n", name)
 	go d.acceptLoop(ln)
 
 	// Lifecycle: a stop request, the idle timer, the lifetime cap, or
@@ -271,20 +296,31 @@ func RunDaemon(ctx context.Context, root, name string, backend sandbox.Backend) 
 				timer.Reset(idle)
 			}
 		case <-idleCh:
+			// Idle means nothing is happening — not merely that no client
+			// has spoken to us. A box quietly serving traffic on a forwarded
+			// port looked exactly like an abandoned one, and got shut down
+			// under the process it existed to run.
+			if running, names := d.anyRunning(); running {
+				fmt.Printf("[session %s] no client for %s, but %s still running — staying up\n",
+					name, idle, strings.Join(names, ", "))
+				timer.Reset(idle)
+				continue
+			}
 			fmt.Printf("[session %s] idle for %s, stopping\n", name, idle)
-			d.shutdown(ln)
+			d.shutdown(ln, StopIdle)
 			return nil
 		case <-ageCh:
+			// A hard cap stays hard: work in the box does not extend it.
 			fmt.Printf("[session %s] max lifetime %s reached, stopping\n", name, spec.MaxAge())
-			d.shutdown(ln)
+			d.shutdown(ln, StopMaxAge)
 			return nil
 		case <-d.stop:
 			fmt.Printf("[session %s] stop requested\n", name)
-			d.shutdown(ln)
+			d.shutdown(ln, StopRequested)
 			return nil
 		case <-ctx.Done():
 			fmt.Printf("[session %s] terminating\n", name)
-			d.shutdown(ln)
+			d.shutdown(ln, StopTerminated)
 			return nil
 		}
 	}
@@ -295,13 +331,76 @@ type daemon struct {
 	root     string
 	inst     sandbox.Instance
 	appDir   string     // host dir mounted at /app: repo dir or workspace
-	execMu   sync.Mutex // one exec at a time; keeps output and firewall transitions ordered
+	execs    *execQueue // one agent command at a time, and it says who holds it
 	stateMu  sync.Mutex // guards state, which pause/resume mutate while clients read it
 	state    *State
 	paused   bool
 	activity chan struct{}
 	stopOnce sync.Once
 	stop     chan struct{}
+}
+
+// execQueue serialises the commands an agent asks for — one at a time keeps
+// output coherent and the backend's provision→run firewall transition
+// unraced — and remembers what holds it, so a caller that has to wait is told
+// what for. A silent hang is the fault; queueing is not, because a genuinely
+// long foreground command (pytest, a build) legitimately makes others wait.
+type execQueue struct {
+	sem    chan struct{}
+	mu     sync.Mutex
+	holder string
+	since  time.Time
+}
+
+func newExecQueue() *execQueue { return &execQueue{sem: make(chan struct{}, 1)} }
+
+// acquire takes the queue for shell. When it is free this is immediate; when
+// it is not, busy is called once with what holds it and for how long, and the
+// wait then runs until the queue frees or ctx ends (the client hanging up or
+// timing out is what cancels it).
+func (q *execQueue) acquire(ctx context.Context, shell string, busy func(holder string, held time.Duration)) error {
+	select {
+	case q.sem <- struct{}{}:
+	default:
+		if holder, held := q.holding(); holder != "" && busy != nil {
+			busy(holder, held)
+		}
+		select {
+		case q.sem <- struct{}{}:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	q.mu.Lock()
+	q.holder, q.since = shell, time.Now()
+	q.mu.Unlock()
+	return nil
+}
+
+func (q *execQueue) release() {
+	q.mu.Lock()
+	q.holder, q.since = "", time.Time{}
+	q.mu.Unlock()
+	<-q.sem
+}
+
+func (q *execQueue) holding() (string, time.Duration) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if q.holder == "" {
+		return "", 0
+	}
+	return q.holder, time.Since(q.since)
+}
+
+// summarise renders a command line for an error or a notice: one line, and
+// short enough to read.
+func summarise(shell string) string {
+	s := strings.Join(strings.Fields(shell), " ")
+	if len(s) > 80 {
+		s = s[:77] + "…"
+	}
+	return s
 }
 
 // setStatus records a lifecycle change in state.json, which is what
@@ -316,11 +415,12 @@ func (d *daemon) setStatus(status string) {
 }
 
 // snapshot copies the state for a reply frame, so an encode never races a
-// concurrent status change.
+// concurrent status change (or a process being recorded).
 func (d *daemon) snapshot() *State {
 	d.stateMu.Lock()
 	defer d.stateMu.Unlock()
 	st := *d.state
+	st.Processes = append([]ManagedProcess(nil), d.state.Processes...)
 	return &st
 }
 
@@ -330,7 +430,12 @@ func (d *daemon) snapshot() *State {
 // session leaves nothing behind. A persistent environment keeps its dir:
 // the guest disk, the workspace and the approved spec are the environment,
 // and `sandbox resume` re-attaches to them.
-func (d *daemon) shutdown(ln net.Listener) {
+//
+// reason outlives the log tail. "It was working last night and now it is
+// off" needs an answer from `sandbox list`, not from a log grep — and for an
+// environment whose job was to keep something running, it is the first thing
+// anyone asks.
+func (d *daemon) shutdown(ln net.Listener, reason string) {
 	ln.Close()
 	d.inst.Close(context.WithoutCancel(d.ctx))
 	name := d.state.Spec.Name
@@ -345,10 +450,11 @@ func (d *daemon) shutdown(ln net.Listener) {
 	d.state.PID = 0
 	d.state.Forwards = nil
 	d.state.Stopped = time.Now()
+	d.state.StopReason = reason
 	if err := SaveState(d.root, d.state); err != nil {
 		fmt.Printf("[session %s] recording stopped state: %v\n", name, err)
 	}
-	fmt.Printf("[session %s] parked — disk kept in %s\n", name, VMDir(d.root, name))
+	fmt.Printf("[session %s] parked (%s) — disk kept in %s\n", name, reason, VMDir(d.root, name))
 }
 
 func (d *daemon) touch() {
@@ -398,23 +504,35 @@ func (d *daemon) handle(conn net.Conn) {
 		d.readFile(enc, req.Path)
 	case "list_files":
 		d.listFiles(enc, req.Path)
+	case "start_process":
+		d.startProcess(conn, enc, req.Process, req.Shell, req.Autostart, req.ReadyPort)
+	case "stop_process":
+		d.stopProcess(conn, enc, req.Process)
+	case "list_processes":
+		d.listProcesses(enc)
+	case "process_logs":
+		d.processLogs(enc, req.Process, req.Lines)
 	default:
 		enc.Encode(frame{Done: true, Error: fmt.Sprintf("unknown op %q", req.Op)})
 	}
 }
 
-// pause suspends the guest. It takes execMu so a command already in
+// pause suspends the guest. It takes the exec queue so a command already in
 // flight finishes first: freezing the guest under a running exec would
-// hang the client holding it with no way to tell why.
+// hang the client holding it with no way to tell why. Managed processes are
+// suspended with everything else — a paused box runs nothing.
 func (d *daemon) pause(enc *lockedEncoder) {
-	d.execMu.Lock()
-	defer d.execMu.Unlock()
-	if !d.paused {
+	if err := d.execs.acquire(d.ctx, "(pause)", nil); err != nil {
+		enc.Encode(frame{Done: true, Error: err.Error()})
+		return
+	}
+	defer d.execs.release()
+	if !d.isPaused() {
 		if err := d.inst.Pause(d.ctx); err != nil {
 			enc.Encode(frame{Done: true, Error: err.Error()})
 			return
 		}
-		d.paused = true
+		d.setPaused(true)
 		d.setStatus(StatusPaused)
 		fmt.Printf("[session %s] paused\n", d.state.Spec.Name)
 	}
@@ -424,19 +542,34 @@ func (d *daemon) pause(enc *lockedEncoder) {
 // resume restarts a paused guest, and is a no-op on a running one — a
 // client that has lost track of the state can always call it.
 func (d *daemon) resume(enc *lockedEncoder) {
-	d.execMu.Lock()
-	defer d.execMu.Unlock()
-	if d.paused {
+	if err := d.execs.acquire(d.ctx, "(resume)", nil); err != nil {
+		enc.Encode(frame{Done: true, Error: err.Error()})
+		return
+	}
+	defer d.execs.release()
+	if d.isPaused() {
 		if err := d.inst.Resume(d.ctx); err != nil {
 			enc.Encode(frame{Done: true, Error: err.Error()})
 			return
 		}
-		d.paused = false
+		d.setPaused(false)
 		d.setStatus(StatusReady)
 		fmt.Printf("[session %s] resumed\n", d.state.Spec.Name)
 	}
 	d.touch()
 	enc.Encode(frame{OK: true, State: d.snapshot(), Done: true})
+}
+
+func (d *daemon) isPaused() bool {
+	d.stateMu.Lock()
+	defer d.stateMu.Unlock()
+	return d.paused
+}
+
+func (d *daemon) setPaused(v bool) {
+	d.stateMu.Lock()
+	defer d.stateMu.Unlock()
+	d.paused = v
 }
 
 // execOne runs one command under the session policy, streaming output
@@ -484,7 +617,9 @@ func (d *daemon) stream(conn net.Conn, enc *lockedEncoder, shell string, phase s
 	}
 
 	// If the client disconnects mid-exec (agent timeout, Ctrl-C), kill
-	// the command instead of wedging the session behind execMu forever.
+	// the command instead of wedging the session behind the queue forever.
+	// The backend takes the whole process tree with it, so nothing the
+	// command started outlives the cancellation.
 	execCtx, cancel := context.WithCancel(d.ctx)
 	defer cancel()
 	go func() {
@@ -492,15 +627,26 @@ func (d *daemon) stream(conn net.Conn, enc *lockedEncoder, shell string, phase s
 		cancel()
 	}()
 
-	d.execMu.Lock()
-	defer d.execMu.Unlock()
+	// Queueing behind another command is legitimate; being told nothing
+	// about it is not. The notice goes out before the wait, so even a client
+	// that gives up on its own timeout has something to report.
+	name := d.state.Spec.Name
+	if err := d.execs.acquire(execCtx, shell, func(holder string, held time.Duration) {
+		enc.Encode(frame{Stream: "stderr", Data: []byte(fmt.Sprintf(
+			"[runanywhere] another command is running in session %q (started %s ago: %s) — this one is queued behind it\n",
+			name, held.Round(time.Second), summarise(holder)))})
+	}); err != nil {
+		enc.Encode(frame{Done: true, Exit: -1, Error: fmt.Sprintf("waiting for session %q: %v", name, err)})
+		return
+	}
+	defer d.execs.release()
 	defer d.touch() // long execs shouldn't count as idle time
 
 	// A paused guest runs nothing; say so instead of blocking on a VM
 	// whose vCPUs are stopped.
-	if d.paused {
+	if d.isPaused() {
 		enc.Encode(frame{Done: true, Exit: -1, Error: fmt.Sprintf(
-			"session %q is paused — run `sandbox resume %s` first", d.state.Spec.Name, d.state.Spec.Name)})
+			"session %q is paused — run `sandbox resume %s` first", name, name)})
 		return
 	}
 
@@ -517,6 +663,395 @@ func (d *daemon) stream(conn net.Conn, enc *lockedEncoder, shell string, phase s
 	}
 	fmt.Printf("(exit %d)\n", code)
 	enc.Encode(f)
+}
+
+// The managed-process ops. A process is not a grant — it runs the commands
+// an exec could already run, under the same approved policy — so nothing
+// here consults the digest or the approval summary. What it adds is the
+// record: a name, a log of its own, a status the guest can be asked for, an
+// off switch, and (opt-in) a place in the environment's next boot.
+
+// startProcess launches a supervised process and records it. The launch is
+// the only part that takes the exec queue: a process that kept the queue
+// would leave the session with no lane for the commands an agent runs
+// against it, which is the whole reason `nohup … &` inside an exec is the
+// wrong shape.
+func (d *daemon) startProcess(conn net.Conn, enc *lockedEncoder, name, command string, autostart *bool, readyPort int) {
+	if err := ValidateProcessName(name); err != nil {
+		enc.Encode(frame{Done: true, Exit: -1, Error: err.Error()})
+		return
+	}
+	session := d.state.Spec.Name
+	recorded := d.process(name)
+	if command == "" {
+		// Restart by name: the recorded command is what "start" means once
+		// a process exists, which is what an on/off switch needs.
+		if recorded == nil {
+			enc.Encode(frame{Done: true, Exit: -1, Error: fmt.Sprintf(
+				"no process named %q in session %q — pass the command to run it for the first time", name, session)})
+			return
+		}
+		command = recorded.Command
+	}
+	if strings.TrimSpace(command) == "" {
+		enc.Encode(frame{Done: true, Exit: -1, Error: "empty process command"})
+		return
+	}
+	if d.isPaused() {
+		enc.Encode(frame{Done: true, Exit: -1, Error: fmt.Sprintf(
+			"session %q is paused — run `sandbox resume %s` first", session, session)})
+		return
+	}
+	if live, _, err := d.probeProcesses([]string{name}); err == nil {
+		if _, up := live[name]; up {
+			enc.Encode(frame{Done: true, Exit: -1, Error: fmt.Sprintf(
+				"process %q is already running in session %q — stop it first, or start it under another name", name, session)})
+			return
+		}
+	}
+
+	proc := ManagedProcess{
+		Name:      name,
+		Command:   command,
+		ReadyPort: readyPort,
+		LogPath:   ProcessLogPath(name),
+		Started:   time.Now(),
+	}
+	// Restarting keeps what the process was recorded with, for every field
+	// the caller did not speak about. "start" on a process that already
+	// exists is an on/off switch, and a switch that quietly returns a
+	// DIFFERENT process is worse than one that refuses: dropping autostart
+	// here meant a crashed server brought back by name stopped coming back
+	// on the next boot, with nothing said and only `process list`'s missing
+	// tag to notice it by.
+	if recorded != nil {
+		proc.Autostart = recorded.Autostart
+		if readyPort == 0 {
+			proc.ReadyPort = recorded.ReadyPort
+		}
+	}
+	// An explicit choice always wins — including an explicit false, which is
+	// the only way to switch autostart off without discarding the process.
+	// That is why this argument is a pointer: for a bool, "not passed" and
+	// "passed as false" are the same value, and one of them must not silently
+	// undo a setting the human was asked about.
+	if autostart != nil {
+		proc.Autostart = *autostart
+	}
+	execCtx, cancel := context.WithCancel(d.ctx)
+	defer cancel()
+	go func() {
+		io.Copy(io.Discard, conn)
+		cancel()
+	}()
+	if err := d.execs.acquire(execCtx, "(start process "+name+")", nil); err != nil {
+		enc.Encode(frame{Done: true, Exit: -1, Error: err.Error()})
+		return
+	}
+	code, out, err := d.runGuestCommand(execCtx, launchScript(proc))
+	d.execs.release()
+	d.touch()
+	switch {
+	case err != nil:
+		enc.Encode(frame{Done: true, Exit: -1, Error: fmt.Sprintf("starting process %q: %v", name, err)})
+		return
+	case code != 0:
+		// It did not survive its first second. The log is the only place
+		// that says why, and the caller should not have to go looking.
+		_, logs, _ := d.runControl(d.ctx, logScript(name, 20))
+		enc.Encode(frame{Done: true, Exit: code, Error: fmt.Sprintf(
+			"process %q exited immediately (launch status %d); its log says:\n%s%s",
+			name, code, strings.TrimSpace(out), tailBlock(logs))})
+		return
+	}
+	d.recordProcess(proc)
+	fmt.Printf("[session %s] process %q started: %s\n", session, name, summarise(command))
+	// Recorded before the readiness wait: it IS running, whatever the port
+	// does next, and a caller told otherwise could not stop it by name.
+	if err := d.waitReady(execCtx, proc); err != nil {
+		enc.Encode(frame{Done: true, Exit: -1, Error: err.Error()})
+		return
+	}
+	enc.Encode(frame{OK: true, Done: true, Processes: []ProcessStatus{{
+		ManagedProcess: proc, State: ProcRunning,
+	}}})
+}
+
+// waitReady blocks until the process is listening on the port it declared.
+// A process with no declared port is ready as soon as it is running — there
+// is nothing else to wait for that does not need per-framework knowledge.
+func (d *daemon) waitReady(ctx context.Context, proc ManagedProcess) error {
+	if proc.ReadyPort <= 0 {
+		return nil
+	}
+	code, _, err := d.runControl(ctx, readyScript(proc.ReadyPort))
+	if err != nil {
+		return fmt.Errorf("waiting for process %q to listen on port %d: %w", proc.Name, proc.ReadyPort, err)
+	}
+	if code != 0 {
+		_, logs, _ := d.runControl(d.ctx, logScript(proc.Name, 20))
+		return fmt.Errorf("process %q is running but nothing was listening on port %d after %ds — it is still up (stop_process %q to take it down); its log says:%s",
+			proc.Name, proc.ReadyPort, readyWaitSeconds, proc.Name, tailBlock(logs))
+	}
+	fmt.Printf("[session %s] process %q is listening on port %d\n", d.state.Spec.Name, proc.Name, proc.ReadyPort)
+	return nil
+}
+
+// stopProcess takes a process down and remembers that it was on purpose, so
+// the next boot leaves it down. The record stays: `list` still shows it, and
+// starting it again needs only its name.
+func (d *daemon) stopProcess(conn net.Conn, enc *lockedEncoder, name string) {
+	if err := ValidateProcessName(name); err != nil {
+		enc.Encode(frame{Done: true, Exit: -1, Error: err.Error()})
+		return
+	}
+	session := d.state.Spec.Name
+	proc := d.process(name)
+	if proc == nil {
+		enc.Encode(frame{Done: true, Exit: -1, Error: fmt.Sprintf("no process named %q in session %q", name, session)})
+		return
+	}
+	if d.isPaused() {
+		enc.Encode(frame{Done: true, Exit: -1, Error: fmt.Sprintf(
+			"session %q is paused — run `sandbox resume %s` first", session, session)})
+		return
+	}
+	execCtx, cancel := context.WithCancel(d.ctx)
+	defer cancel()
+	go func() {
+		io.Copy(io.Discard, conn)
+		cancel()
+	}()
+	if err := d.execs.acquire(execCtx, "(stop process "+name+")", nil); err != nil {
+		enc.Encode(frame{Done: true, Exit: -1, Error: err.Error()})
+		return
+	}
+	_, out, err := d.runGuestCommand(execCtx, stopScript(name))
+	d.execs.release()
+	d.touch()
+	if err != nil {
+		enc.Encode(frame{Done: true, Exit: -1, Error: fmt.Sprintf("stopping process %q: %v%s", name, err, tailBlock(out))})
+		return
+	}
+	proc.Stopped = true
+	proc.StoppedAt = time.Now()
+	d.recordProcess(*proc)
+	fmt.Printf("[session %s] process %q stopped\n", session, name)
+	enc.Encode(frame{OK: true, Done: true, Processes: []ProcessStatus{{
+		ManagedProcess: *proc, State: ProcStopped,
+	}}})
+}
+
+// listProcesses answers "is it running?" — the question that used to cost an
+// exec the caller had to know to write, on a queue that may already be busy.
+func (d *daemon) listProcesses(enc *lockedEncoder) {
+	procs := d.processes()
+	if len(procs) == 0 {
+		enc.Encode(frame{OK: true, Done: true})
+		return
+	}
+	names := make([]string, len(procs))
+	for i, p := range procs {
+		names[i] = p.Name
+	}
+	live, probed, err := d.probeProcesses(names)
+	if err != nil {
+		enc.Encode(frame{Done: true, Error: fmt.Sprintf("asking the guest about its processes: %v", err)})
+		return
+	}
+	statuses := make([]ProcessStatus, 0, len(procs))
+	for _, p := range procs {
+		st := ProcessStatus{ManagedProcess: p, State: ProcStopped}
+		switch pid, up := live[p.Name]; {
+		case up:
+			st.State, st.PID = ProcRunning, pid
+		case p.Stopped:
+			st.State = ProcStopped
+		case !probed:
+			st.State = ProcUnknown
+		default:
+			// Nobody stopped it and it is gone: it crashed or it finished.
+			// Recording the intent separately from the probe is what makes
+			// that distinguishable at all.
+			st.State = ProcExited
+		}
+		statuses = append(statuses, st)
+	}
+	enc.Encode(frame{OK: true, Done: true, Processes: statuses})
+}
+
+// processLogs tails a process's own log. `sandbox logs` is the daemon's
+// transcript — boot progress plus every command interleaved — which is
+// exactly what you cannot read a server's output out of.
+func (d *daemon) processLogs(enc *lockedEncoder, name string, lines int) {
+	if err := ValidateProcessName(name); err != nil {
+		enc.Encode(frame{Done: true, Error: err.Error()})
+		return
+	}
+	if d.process(name) == nil {
+		enc.Encode(frame{Done: true, Error: fmt.Sprintf("no process named %q in session %q", name, d.state.Spec.Name)})
+		return
+	}
+	if d.isPaused() {
+		enc.Encode(frame{Done: true, Error: fmt.Sprintf("session %q is paused — resume it to read process logs", d.state.Spec.Name)})
+		return
+	}
+	_, out, err := d.runControl(d.ctx, logScript(name, lines))
+	if err != nil {
+		enc.Encode(frame{Done: true, Error: err.Error()})
+		return
+	}
+	enc.Encode(frame{OK: true, Done: true, Data: []byte(out)})
+}
+
+// probeProcesses asks the guest which of names are up. The second return
+// reports whether the guest actually answered: "the probe failed" and "the
+// process is down" must not look the same to a caller.
+func (d *daemon) probeProcesses(names []string) (map[string]int, bool, error) {
+	if len(names) == 0 {
+		return map[string]int{}, true, nil
+	}
+	if d.isPaused() {
+		// A paused box runs nothing and answers nothing; its processes are
+		// suspended rather than gone, so claim neither.
+		return map[string]int{}, false, nil
+	}
+	ctx, cancel := context.WithTimeout(d.ctx, 30*time.Second)
+	defer cancel()
+	_, out, err := d.runControl(ctx, statusScript(names))
+	if err != nil {
+		return nil, false, err
+	}
+	return parseStatus(out), true, nil
+}
+
+// runControl runs a RunAnywhere-authored control command in the guest
+// OUTSIDE the exec queue: a liveness probe, a log tail. That is deliberate —
+// "is my process running?" and "what did it print?" must stay answerable
+// while the queue is busy, which is precisely when they are asked. These
+// commands take no agent input beyond a name the validator has already
+// restricted, reach no network, and change nothing.
+func (d *daemon) runControl(ctx context.Context, script string) (int, string, error) {
+	return d.runGuestCommand(ctx, script)
+}
+
+// runGuestCommand runs one RunAnywhere-authored command and captures its
+// output instead of streaming it: the caller reports it as part of an
+// answer, not as a transcript.
+func (d *daemon) runGuestCommand(ctx context.Context, script string) (int, string, error) {
+	var out strings.Builder
+	code, err := d.inst.Exec(ctx, sandbox.Command{
+		Shell:  script,
+		Phase:  sandbox.PhaseRun,
+		Stdout: &out,
+		Stderr: &out,
+	})
+	return code, out.String(), err
+}
+
+// startAutostartProcesses replays the environment's processes on a boot. It
+// runs after provisioning, before the socket serves, so a resumed box is
+// serving again by the time `sandbox resume` returns.
+//
+// This is the one place where code an agent wrote AFTER the human approved
+// the policy runs with nobody watching. It widens nothing — a process reaches
+// exactly what the approved policy allows — but it is a new fact about the
+// environment, so it is opt-in per process, it is named on the approval
+// screen of any persistent environment, and every boot says out loud what it
+// brought back.
+func (d *daemon) startAutostartProcesses() {
+	name := d.state.Spec.Name
+	for _, p := range d.processes() {
+		if !p.Autostart || p.Stopped {
+			continue
+		}
+		fmt.Printf("[session %s] restarting managed process %q: %s\n", name, p.Name, summarise(p.Command))
+		p.Started = time.Now()
+		code, out, err := d.runGuestCommand(d.ctx, launchScript(p))
+		switch {
+		case err != nil:
+			fmt.Printf("[session %s] process %q did not restart: %v\n", name, p.Name, err)
+		case code != 0:
+			fmt.Printf("[session %s] process %q did not restart (status %d)%s\n", name, p.Name, code, tailBlock(out))
+		default:
+			d.recordProcess(p)
+			if err := d.waitReady(d.ctx, p); err != nil {
+				// Not fatal: it is running, and a boot must not hang on a
+				// port that may never open.
+				fmt.Printf("[session %s] %v\n", name, err)
+			}
+		}
+	}
+}
+
+// anyRunning reports whether the box still has work in it, and what. The idle
+// timer asks this before shutting an environment down: idle has to mean "no
+// client contact AND nothing running", not "no client contact", or a box
+// whose entire job is to keep serving is killed for doing it.
+func (d *daemon) anyRunning() (bool, []string) {
+	procs := d.processes()
+	names := make([]string, 0, len(procs))
+	for _, p := range procs {
+		if !p.Stopped {
+			names = append(names, p.Name)
+		}
+	}
+	live, _, err := d.probeProcesses(names)
+	if err != nil {
+		// The guest could not be asked. Keeping the box up on a failed probe
+		// is the safe way to be wrong: the alternative kills a process that
+		// may well be running, and max-age still caps the box either way.
+		return len(names) > 0, names
+	}
+	var running []string
+	for _, n := range names {
+		if _, up := live[n]; up {
+			running = append(running, n)
+		}
+	}
+	return len(running) > 0, running
+}
+
+// process returns a copy of one recorded process, or nil.
+func (d *daemon) process(name string) *ManagedProcess {
+	d.stateMu.Lock()
+	defer d.stateMu.Unlock()
+	if i := findProcess(d.state.Processes, name); i >= 0 {
+		p := d.state.Processes[i]
+		return &p
+	}
+	return nil
+}
+
+// processes copies the recorded list, so a reply never races a launch.
+func (d *daemon) processes() []ManagedProcess {
+	d.stateMu.Lock()
+	defer d.stateMu.Unlock()
+	return append([]ManagedProcess(nil), d.state.Processes...)
+}
+
+// recordProcess writes one process into state.json, replacing any earlier
+// record of the same name. The record is what survives the daemon.
+func (d *daemon) recordProcess(p ManagedProcess) {
+	d.stateMu.Lock()
+	defer d.stateMu.Unlock()
+	if i := findProcess(d.state.Processes, p.Name); i >= 0 {
+		d.state.Processes[i] = p
+	} else {
+		d.state.Processes = append(d.state.Processes, p)
+	}
+	if err := SaveState(d.root, d.state); err != nil {
+		fmt.Printf("[session %s] recording process %s: %v\n", d.state.Spec.Name, p.Name, err)
+	}
+}
+
+// tailBlock formats captured guest output for an error message, or nothing
+// when there was none.
+func tailBlock(out string) string {
+	if strings.TrimSpace(out) == "" {
+		return ""
+	}
+	return "\n" + strings.TrimSpace(out)
 }
 
 // The file ops do host-side IO on the workspace mount — the same bytes

@@ -36,13 +36,40 @@ func TestBuildScript(t *testing.T) {
 		// Expandable env keeps $HOME unescaped inside double quotes.
 		`export "UV_PROJECT_ENVIRONMENT=$HOME/.runanywhere/venv"`,
 		"$HOME/.local/bin",
+		// The caller's command runs in a session of its own, so a
+		// cancelled exec has a whole tree to kill rather than just the
+		// shell sshd forked.
+		`exec setsid -w bash -c "$__ra_payload"`,
 	} {
-		if !strings.Contains(script, want) {
-			t.Errorf("script missing %q:\n%s", want, script)
+		if !strings.Contains(script.Text, want) {
+			t.Errorf("script missing %q:\n%s", want, script.Text)
 		}
 	}
-	if !strings.HasSuffix(strings.TrimSpace(script), "uv sync") {
-		t.Errorf("command must be last:\n%s", script)
+	if script.PIDFile == "" || !strings.HasPrefix(script.PIDFile, guestExecDir+"/") {
+		t.Errorf("pid file = %q, want one under %s", script.PIDFile, guestExecDir)
+	}
+	if !strings.Contains(script.Text, shellQuote(script.PIDFile)) {
+		t.Errorf("payload never records its session leader in %s:\n%s", script.PIDFile, script.Text)
+	}
+	// The caller's command line is the last thing in the payload, and the
+	// payload is what the new session runs.
+	payload, _, ok := strings.Cut(script.Text, "\nif command -v setsid")
+	if !ok {
+		t.Fatalf("script lost its setsid guard:\n%s", script.Text)
+	}
+	if !strings.HasSuffix(strings.TrimSpace(payload), `uv sync`+"\n'") {
+		t.Errorf("command must be last in the payload:\n%s", payload)
+	}
+}
+
+// Two execs must never share a pid file: cancelling one would then reap the
+// other's process tree.
+func TestBuildScriptPIDFilesAreUnique(t *testing.T) {
+	cmd := sandbox.Command{Shell: "sleep 1"}
+	a := buildScript(sandbox.Spec{}, cmd, "/app")
+	b := buildScript(sandbox.Spec{}, cmd, "/app")
+	if a.PIDFile == b.PIDFile {
+		t.Errorf("two execs got the same pid file %q", a.PIDFile)
 	}
 }
 
