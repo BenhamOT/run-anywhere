@@ -1,9 +1,14 @@
 # internal/sandbox — the isolation-backend interface
 
-Defines the seam every platform's isolation layer implements: macOS VM
-today, Linux rootless and Windows WSL2 next, a Wasm tier someday. The
-session layer never talks to a hypervisor directly — keeping this seam
+Defines the seam every platform's isolation layer implements: a macOS VM
+and a rootless Linux container today, Windows next, a Wasm tier someday.
+The session layer never talks to a hypervisor directly — keeping this seam
 narrow is what lets backends slot in without a rewrite.
+
+The two shipped backends are built from completely different primitives —
+a VM with an in-guest firewall, and namespaces with a host-side proxy —
+which is the seam's real test. Everything above it is unchanged by which
+one is running.
 
 ## The interface
 
@@ -49,7 +54,8 @@ spec" mechanical rather than a convention.
 
 - `AllowHosts` — the approved runtime allowlist, already canonical (see
   [egress](egress.md)). May contain single-label wildcards; the vz
-  backend refuses those rather than silently ignoring them.
+  backend refuses those rather than silently ignoring them, while the
+  linuxns backend matches names per connection and can enforce them.
 - `AllowRegistries` — the human approved package-registry egress for the
   whole session, so `RegistryHosts` apply to user commands too.
 - `RegistryHosts` — the *expansion* of that grant (pypi.org and
@@ -78,17 +84,25 @@ is one nothing should run under.
 | `PhaseRun` | `AllowHosts`, plus `RegistryHosts` only if `AllowRegistries` |
 
 Reaching `PhaseRun` locks the policy down for the rest of the instance's
-life. **Known gap:** the vz backend applies its ruleset only on the first
-`PhaseRun` command, so `EgressFor(PhaseProvision)` is computed and not
-enforced — provisioning and boot-time installs currently run with
-unrestricted egress. See the known-gaps list in `CLAUDE.md`.
+life. **Known gap, vz only:** that backend applies its ruleset only on the
+first `PhaseRun` command, so `EgressFor(PhaseProvision)` is computed and not
+enforced — provisioning and boot-time installs run with unrestricted egress
+there. The linuxns backend enforces both phases from boot, because its
+enforcement point is a host-side proxy rather than an in-guest ruleset that
+has to be installed first. See the known-gaps list in `CLAUDE.md`.
 
 ## Backend selection (select.go)
 
 Platform packages register a constructor per GOOS via
 `Register(goos, ctor)` — wired in `cmd/runanywhere`'s `init` (vz for
-darwin). `ForHost()` picks the backend for the current platform and
-errors descriptively on unsupported ones.
+darwin, linuxns for linux). `ForHost()` picks the backend for the current
+platform and errors descriptively on unsupported ones.
+
+A backend may need the binary to route an argument of its own —
+`linuxns.InitArg`, which is how it re-execs itself as a sandbox's init.
+Any program embedding these backends has to dispatch that before its own
+argument parsing; a program that does not gets a child that runs *itself*
+inside the new namespaces instead of the init.
 
 ## Testing
 

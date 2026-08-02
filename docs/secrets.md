@@ -19,9 +19,13 @@ across apps.
   against the login keychain. The secret value is passed on **stdin**,
   never argv, so it can't appear in the process table. Entries are keyed
   by a service name derived from the app ID plus the secret name.
-- **Other platforms** (`store_other.go`) — the not-yet-implemented stub
-  (null store). The Linux backend work (build-order step 4) includes a
-  real secret store for Linux.
+- **Other platforms** (`store_other.go`) — a null store. `Get` always
+  misses, so session resolution falls through to the environment, and
+  `Set` fails loudly rather than pretending to persist a value that would
+  vanish. This is the path on Linux today, and it is why `--secret NAME`
+  still works there: an agent in CI or on a headless box has no keyring
+  and supplies secrets by environment anyway. A Secret Service (D-Bus)
+  store would only add something on a Linux desktop; it is not built.
 
 ## Flow at session start
 

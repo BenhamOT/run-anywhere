@@ -17,10 +17,10 @@ import (
 	"runanywhere/internal/session"
 )
 
-const sandboxUsage = `runanywhere sandbox — a persistent sandbox session: boot the VM once,
+const sandboxUsage = `runanywhere sandbox — a persistent sandbox session: boot it once,
 run commands in it repeatedly. Built for agents iterating on untrusted
-code (build, test, read the failure, retry) where a VM boot per command
-would be untenable.
+code (build, test, read the failure, retry) where a fresh sandbox per
+command would be untenable.
 
 Usage:
   runanywhere sandbox preflight [<dir | github-url>] [policy flags] [--json]

@@ -1,7 +1,7 @@
 ---
 name: use-runanywhere
 description: >
-  Run code inside a local VM sandbox with RunAnywhere instead of on the
+  Run code inside a local sandbox with RunAnywhere instead of on the
   host — snippets you wrote, an unaudited repo, a build or test suite, a
   dev server, or an agent needing scoped network and secrets. Use whenever
   executing something on the host would be a risk that cannot be taken
@@ -12,9 +12,10 @@ description: >
 
 # Running code with RunAnywhere
 
-RunAnywhere boots a local Linux VM: deny-by-default egress, no host
-filesystem access beyond a directory a human approved, secrets injected
-from the OS keychain by name. Prefer it over the host for anything you
+RunAnywhere boots a local Linux environment — a VM on macOS, a rootless
+container on Linux — with deny-by-default egress, no host filesystem
+access beyond a directory a human approved, and secrets injected from the
+OS keychain by name. Prefer it over the host for anything you
 would not want run unsupervised on the operator's machine — code you just
 wrote, someone else's repo, a dependency install, a server that opens a
 port.
@@ -60,7 +61,8 @@ is not zero-grant and goes through approval below.
    - `--persist` — keep the environment's disk when it stops, so
      `sandbox resume` re-attaches to the same box with everything it
      installed. For a long-lived environment, not one-off work: it leaves
-     a durable VM on the human's machine until `sandbox destroy`, so it
+     a durable environment on the human's machine until `sandbox
+     destroy`, so it
      rides the digest, and the disk is bound to that digest — a different
      policy cannot re-attach to it
    - `--forward P`, `--secret NAME`, `--runtime NAME`, `--setenv K=V`

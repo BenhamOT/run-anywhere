@@ -22,6 +22,7 @@ What sessions are built from:
 | [secrets](secrets.md) | Per-app secret storage in the OS keychain |
 | [sandbox](sandbox.md) | The isolation-backend interface every platform implements |
 | [sandbox/vz](sandbox-vz.md) | The macOS backend: a Linux VM on Virtualization.framework |
+| [sandbox/linuxns](sandbox-linuxns.md) | The Linux backend: a rootless container of kernel namespaces, with egress through a host-side name-aware proxy |
 | [sandbox/sandboxtest](sandbox-sandboxtest.md) | In-memory fake backend for tests |
 
 `cmd/runanywhere` wires these together; it holds only CLI concerns

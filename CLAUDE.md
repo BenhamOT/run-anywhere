@@ -43,9 +43,9 @@ This is the headline feature, not a footnote. A user who wanted convenience alon
 - Secrets live in the OS keychain (`runanywhere secret set` stores them there, reading the value from stdin so it never touches argv), injected as env vars at launch, scoped per-app.
 - Agent-supplied package names pass a strict character-set validator and are quoted into RunAnywhere-authored install commands — no flag smuggling, no shell syntax.
 
-## Build order and current status (updated 2026-07-29)
+## Build order and current status (updated 2026-07-30)
 
-The project is a working end-to-end agent sandbox on macOS. The per-package docs in `docs/` are the detailed source of truth — keep them current alongside this summary (the README deliberately carries no status section).
+The project is a working end-to-end agent sandbox on macOS and Linux. The per-package docs in `docs/` are the detailed source of truth — keep them current alongside this summary (the README deliberately carries no status section).
 
 1. ✅ Sandbox backend interface + macOS backend — `internal/sandbox` (backend
    seam + in-memory fake) and `internal/sandbox/vz`: a real Linux VM on Apple
@@ -177,11 +177,49 @@ The project is a working end-to-end agent sandbox on macOS. The per-package docs
    behaviour), a `sandboxtest` fake that can model a dead transport
    (`BreakTransport`) for the seam contract, and `selftest`'s persistence
    case, which now pauses with a live forward and connects through it.
-9. ⬜ The Linux backend (fastest to iterate on; CI-friendly) — and its secret
-   store (`internal/secrets` currently has a darwin keychain impl + stub).
-   Worth more than its position suggests: the wedge user's agent is often
-   running on Linux or in CI, so this is the platform that serves the
-   primary user, not just the easy one.
+9. ✅ The Linux backend (2026-07-30) — `internal/sandbox/linuxns`,
+   `linux-rootless`: a rootless container of kernel namespaces (user,
+   mount, pid, net, ipc, uts) with a **single** uid/gid mapping, so the
+   host user is uid 0 inside and no setuid helper (`newuidmap`) is needed —
+   installing one would break the constraint the project exists for. Root
+   is an overlay of a shared Ubuntu 24.04 base tree (downloaded once,
+   checksum-verified, then *prepared inside a sandbox of this backend*:
+   python3, pip, curl, ca-certificates, procps) plus a per-instance upper
+   layer, the repo bound at `/app`, a private /proc, /dev, /tmp, /run, then
+   `pivot_root` with the old root detached. RunAnywhere re-execs itself as
+   the sandbox's init (`linuxns.InitArg`, dispatched in `main.go` before
+   anything else — a program that fails to route it gets a child running
+   *itself* inside the namespaces); one socketpair carries exec, dial-in,
+   dial-out, freeze/thaw, with descriptors passed alongside the frames.
+
+   The egress story is the interesting half and is **stricter than vz's**.
+   The sandbox's netns is empty — no interface, no route, no resolver — so
+   deny-by-default is the kernel's rather than a firewall's, and the single
+   way out is an HTTP+SOCKS5 proxy init serves on loopback whose every
+   connection becomes a "dial this host for me" request the *host* answers
+   only if the approved policy allows that name. Three consequences: the
+   check is per-connection **by name** (so wildcards are enforceable here,
+   and DNS rotation is a non-issue); the **provision phase is policed too**,
+   closing the gap vz still has; and resolution happens host-side, so
+   loopback and link-local are refused however an approved name resolves —
+   an allowlist entry can never become a route to the host's own services
+   or a cloud metadata endpoint. The cost, stated plainly: only
+   proxy-aware clients get out (everything `internal/toolchain` drives is;
+   a raw TCP client fails closed).
+
+   Verified end to end on a real Linux kernel as a non-root user: all
+   seven runtimes provision, `pip install` works under a registries-only
+   policy, exec/cancellation/detached processes, port forwarding,
+   pause/resume through a live forward, and persistence via the overlay
+   upper layer. `runanywhere selftest` passes on both backends.
+
+   **Not done, deliberately:** the Linux secret store. `internal/secrets`
+   still falls back to `nullStore` + environment resolution off Linux's
+   keychain. A Secret Service (D-Bus) implementation needs a desktop
+   session to mean anything, and the primary Linux user — an agent in CI or
+   on a headless box — has no keyring for it to talk to and supplies
+   secrets by environment already, which works today. Untested credential
+   code was the worse trade.
 10. ⬜ Windows backend; then prebuilt per-stack base images, memory/disk
     caps, save/restore, real signing/notarization, Wasm tier exploration.
 
@@ -199,17 +237,24 @@ through sessions — there is no LLM call anywhere in RunAnywhere.
 
 Known gaps within the done steps:
 
-- **The provision phase is not firewalled at all.** `EgressFor(PhaseProvision)`
+- **The provision phase is not firewalled at all — on the vz backend.**
+  (The linuxns backend closes this: its enforcement point is a host-side
+  proxy that exists before the sandbox does, so both phases are policed
+  from boot. What follows is about vz only, and is now the clearest case
+  of the two backends disagreeing about how much of the approval screen is
+  real.) `EgressFor(PhaseProvision)`
   and `NetworkPolicy.ProvisionHosts` compute the right scoped allowlist, but
   nothing applies it: the vz backend only applies a ruleset when it sees the
   first `PhaseRun` command (`vz_darwin.go`'s `Exec`), so toolchain setup and
   boot-time package installs run with unrestricted egress. A spec declaring
   only `{runtime: python3, packages: [requests]}` renders "Network none — all
   egress denied" while `pip install requests` executes that package's
-  arbitrary setup code with the whole internet reachable. `selftest` currently
-  *asserts* this ("provision-phase egress to google.com should work"). This is
-  the last place the approval screen promises containment the backend does not
-  enforce, which is exactly the bar the security-posture section sets. The fix
+  arbitrary setup code with the whole internet reachable. `selftest` no longer
+  asserts this — it now grants the provision-phase host explicitly, so the
+  check reads on both backends — but nothing asserts the opposite either,
+  because on vz it would fail. This is the last place the approval screen
+  promises containment a backend does not enforce, which is exactly the bar
+  the security-posture section sets. The fix
   is to apply `EgressFor(PhaseProvision)` up front and re-apply the run policy
   at the transition — `nft -f` already replaces the ruleset atomically and
   `applyFirewall` is idempotent by design, and `registry.Provision()` already
@@ -219,14 +264,37 @@ Known gaps within the done steps:
   environment (it does skip the installs themselves when
   `State.Provisioned` matches, which narrows but does not close it).
 - Firewall IPs are pinned at apply time (CDN rotation mid-run gets blocked),
-  IPv4-only, and DNS to the gateway stays open as a covert channel. Pinning
-  hurts most in a durable box, which is exactly the thing that stays up long
-  enough for an address to rotate out from under it.
-- Wildcard patterns parse in `internal/egress` but are refused by both
-  `Spec.Validate` and the vz renderer, because a resolve-and-pin firewall
-  cannot enforce one. They become usable when enforcement moves to a
-  name-aware guard (an in-guest proxy or DNS-aware filter that matches the
-  hostname per connection instead of pinning resolved addresses).
+  IPv4-only, and DNS to the gateway stays open as a covert channel — all vz
+  only, all consequences of enforcing inside the guest. Pinning hurts most in
+  a durable box, which is exactly the thing that stays up long enough for an
+  address to rotate out from under it.
+- Wildcard patterns parse in `internal/egress` but are refused by
+  `Spec.Validate` and by the vz renderer, because a resolve-and-pin firewall
+  cannot enforce one. **The linuxns backend can** — that is what the
+  name-aware guard this gap anticipated turned out to be — so the remaining
+  blocker is a session-level policy question rather than a missing mechanism:
+  `Validate` is shared, and a spec whose grants only some backends can honour
+  is a worse failure than one that is refused everywhere. Lifting it means
+  deciding what a wildcard means on a host running vz.
+- The linuxns backend's own limits, in the same spirit: only proxy-aware
+  clients reach an approved host (a raw TCP client fails closed); the kernel
+  is shared with the host, which is a weaker wall than a VM; unprivileged
+  user namespaces and overlayfs (Linux 5.11+) are required, and Ubuntu
+  24.04+ blocks the former by default (`Available` names the sysctl); and a
+  single mapped uid means an apt package whose maintainer script chowns to
+  another account cannot configure, which is why the base image turns apt
+  recommends off. See `docs/sandbox-linuxns.md`.
+- One mapped uid also means there is **no boundary inside** a linuxns
+  sandbox: every process there is uid 0 with full capabilities over the
+  namespace, including over init, whose control descriptor is reachable via
+  `/proc/1/fd`. What that buys hostile code is the ability to lie to the
+  host about a command — forge an exit status, suppress output — and
+  nothing more, because every request the host answers is either
+  policy-checked (`dial-out`) or incapable of widening anything. Containment
+  holds; result integrity does not. Worth keeping in view because agents
+  act on results: "the tests passed" is, on this backend, a claim made from
+  inside the sandbox. Closing it needs a second mapped uid, which needs
+  `newuidmap`, which is an install.
 - Managed processes have no supervision: one that crashes stays down and is
   reported `exited` (autostart is boot-level, not crash-level). Restart
   policies with backoff are the obvious next step, left out until something
@@ -246,19 +314,30 @@ Known gaps within the done steps:
   both surfaces cancel on their own timeouts. If agents turn out to want a
   failure instead, that is a one-line change in `execQueue.acquire`.
 
-See `docs/sandbox-vz.md` for debugging notes on the vz backend.
+See `docs/sandbox-vz.md` for debugging notes on the vz backend, and
+`docs/sandbox-linuxns.md` for the Linux one.
 
 ### Positioning risks to keep in view
 
 Not blockers, but they should inform what gets built next. Revisit when a
 step completes.
 
-- **Windows carries the whole thesis.** "Installs nothing" is the claim
-  nothing else can match, and Windows is where much of the agent-operator
-  population is — yet Hyper-V is absent on Home edition and WSL2 costs a
-  reboot. If the constraint cannot be honoured there, the pitch narrows to
-  developers on Unix. Worth a throwaway spike well before step 5 rather
-  than discovering it at step 5.
+- **Windows carries the whole thesis, and it is next.** "Installs nothing"
+  is the claim nothing else can match, and Windows is where much of the
+  agent-operator population is — yet Hyper-V is absent on Home edition and
+  WSL2 costs a reboot. If the constraint cannot be honoured there, the
+  pitch narrows to developers on Unix. Spike it before committing to a
+  design: both shipped backends found their real constraints (Apple's
+  save/restore refusal, unprivileged-userns policy on Ubuntu 24.04) only
+  once something was actually running.
+- **"Installs nothing" has a second edge on Linux: it can also mean
+  "refuses to start".** The macOS backend needs an entitlement we control.
+  The Linux one needs kernel policy we do not — unprivileged user
+  namespaces are off by default on Ubuntu 24.04+, and the fix is a sysctl
+  an administrator runs. That is honest and legible (`Available` says
+  exactly what to run) but it is still a door that can be shut on the
+  platform serving the primary user. Worth watching whether distributions
+  tighten further.
 - **The long tail of builds is what kills tools in this genre.** Vagrant
   did exactly "clone a repo, run one command, get the app running," was
   everywhere for four years, and died to the maintenance cost of arbitrary
@@ -311,8 +390,12 @@ CLI; `mcpcmd.go` serves the same surface over MCP; `secretcmd.go` is the
    prompt) and hand them to the daemon through its process environment.
 5. `internal/sandbox` — `ForHost()` (select.go) returns the backend
    registered for this GOOS; `main.go`'s `init` registers `vz.New` for
-   darwin. The seam is `Backend`/`Instance`/`Spec`/`Command` in sandbox.go —
-   the session layer never touches a hypervisor directly.
+   darwin and `linuxns.New` for linux. The seam is
+   `Backend`/`Instance`/`Spec`/`Command` in sandbox.go — the session layer
+   never touches a hypervisor directly, and the two shipped backends share
+   no primitive, which is the seam's real test. `main.go` also dispatches
+   `linuxns.InitArg` ahead of every other argument: that is the Linux
+   backend re-execing this binary as a sandbox's init, not a subcommand.
 6. `internal/mcpserver` — the session surface as MCP tools over stdio
    (`preflight`, `sandbox_start/exec/…`, `install_packages`,
    `execute_code`), digest enforced server-side, request/tool-call
@@ -331,6 +414,25 @@ backend applies inside the guest on the first `PhaseRun` command, from
 silently dropping them, since it pins resolved addresses. Files are split with
 `//go:build darwin` plus stubs (vz_stub.go,
 clonefile_other.go) so the package compiles on every platform.
+
+### The Linux backend (`internal/sandbox/linuxns`)
+
+Full walkthrough in linuxns.go's package comment and `docs/sandbox-linuxns.md`.
+The shape: `rootfs.go` + `rootfs_linux.go` fetch, verify and prepare the
+shared Ubuntu base tree (the preparation runs *inside a sandbox of this
+backend*, which is also the first thing a fresh machine exercises);
+`backend_linux.go` forks the init into new namespaces and owns the host side
+— the phase latch, the egress decision (`dialOut`, `guardEgressAddress`), the
+lifecycle; `init_linux.go` is what runs as pid 1 inside; `mount_linux.go`
+builds the root and pivots into it; `proto.go` + `conn_unix.go` are the
+control protocol and its descriptor passing; `proxy.go` is the in-sandbox
+HTTP/SOCKS5 listener; `script.go` and `forward.go` are shared plumbing.
+
+Everything except the four `_linux.go` files is portable and unit-tested on
+any platform (`stub_other.go` keeps the package compiling elsewhere), which
+is deliberate: the proxy protocol parsing, the descriptor-passing protocol
+and the tarball extraction are where the interesting bugs live, and none of
+them need a Linux kernel to be wrong.
 
 ### Invariants to preserve when changing things
 
@@ -517,11 +619,27 @@ invariants change.
 
 - `go test ./...` and `go vet ./...` run everywhere with no entitlement —
   unit tests use `internal/sandbox/sandboxtest` (in-memory fake backend)
-  and pure-logic tests in each package. All green as of 2026-07-23.
+  and pure-logic tests in each package. All green as of 2026-07-30.
 - Anything touching the real VM path needs `./scripts/build.sh` (go build +
   codesign with `build/vz.entitlements`), then `./runanywhere selftest` —
   the backend's e2e acceptance test: boot, exec, repo mount, and all three
   egress-policy cases. First run downloads a ~600 MB base image (cached).
+- `selftest` is backend-agnostic and is the acceptance test for the Linux
+  backend too — no entitlement, no signing, just `go build` and run it on a
+  Linux host (first run downloads and prepares a ~30 MB base rootfs). Both
+  backends pass it as of 2026-07-30. Note what it asserts about phases: the
+  spec grants a provision-only host so the provision-phase check means the
+  same thing on a backend that firewalls provisioning and one that does not,
+  and the persistence check asks the state dir to be non-empty rather than
+  naming an artifact, because durable state is a disk image on one backend
+  and a directory layer on the other.
+- Cross-checking the Linux backend from a Mac: `GOOS=linux GOARCH=… go
+  build` and run it in any Linux VM you already have (a `podman machine` is
+  enough — it is a real kernel, and `su - core` gets you the unprivileged
+  path rather than root's). Watch for hosts your network blocks: `selftest`
+  hard-codes `example.com` as its allowlisted host, and a network that
+  resets it will fail the run for reasons that have nothing to do with the
+  sandbox — check the host can reach it before believing the failure.
 - `./scripts/install.sh` puts the repo's binary on the PATH
   (`/usr/local/bin/runanywhere`, or `--prefix DIR`): it rebuilds via
   `build.sh` first (`--no-build` to skip), swaps atomically through a

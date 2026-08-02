@@ -1,7 +1,7 @@
-// Package session implements persistent sandbox sessions: one VM held by a
-// background daemon across CLI invocations, so an agent can boot once and
+// Package session implements persistent sandbox sessions: one sandbox held
+// by a background daemon across CLI invocations, so an agent can boot once and
 // exec repeatedly (build, test, read the failure, retry) without paying a
-// VM boot per command.
+// fresh sandbox per command.
 //
 // A session's isolation policy — repo dir, egress allowlist, registry
 // access, forwarded ports, secret names — is declared once at start, shown
@@ -333,7 +333,7 @@ func (s *Spec) Render() string {
 	w("Sandbox session %q wants:", s.Name)
 	w("")
 	if s.RepoDir != "" {
-		w("  Repo      %s — mounted read-write at /app in the VM", s.RepoDir)
+		w("  Repo      %s — mounted read-write at /app in the sandbox", s.RepoDir)
 	} else if s.Persist {
 		w("  Workspace a folder RunAnywhere creates for this environment —")
 		w("            no host directory is shared, and it is kept between runs")
@@ -386,7 +386,7 @@ func (s *Spec) Render() string {
 	if s.AllowRegistries {
 		if regHosts := s.RegistryHosts(); len(regHosts) > 0 {
 			w("  Installs  %s — reachable all session so packages can be", strings.Join(regHosts, ", "))
-			w("            installed at any time (they run code inside the VM)")
+			w("            installed at any time (they run code inside the sandbox)")
 		} else {
 			w("  Installs  allowed, but runtime %q has no package manager, so this", rt.Name)
 			w("            grants no additional network access")
