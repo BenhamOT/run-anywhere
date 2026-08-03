@@ -1,7 +1,8 @@
-// Command runanywhere is a local VM sandbox for running untrusted code:
-// an AI agent (or a human) gets an ephemeral Linux VM on this machine
-// with deny-by-default egress and no host filesystem access beyond what
-// a human approved before anything executed.
+// Command runanywhere is a local sandbox for running untrusted code: an AI
+// agent (or a human) gets an ephemeral Linux environment on this machine —
+// a VM on macOS, a rootless container on Linux — with deny-by-default
+// egress and no host filesystem access beyond what a human approved before
+// anything executed.
 package main
 
 import (
@@ -22,6 +23,7 @@ import (
 	"runanywhere/internal/egress"
 	"runanywhere/internal/egress/registry"
 	"runanywhere/internal/sandbox"
+	"runanywhere/internal/sandbox/linuxns"
 	"runanywhere/internal/sandbox/vz"
 
 	"golang.org/x/term"
@@ -33,28 +35,31 @@ var version = "0.0.1-dev"
 
 func init() {
 	sandbox.Register("darwin", vz.New)
+	sandbox.Register("linux", linuxns.New)
 }
 
-const usage = `runanywhere — a local VM sandbox for running untrusted code.
+const usage = `runanywhere — a local sandbox for running untrusted code.
 
-Gives an AI agent (or you) an ephemeral Linux VM on this machine: network
-denied by default except an approved allowlist, no host filesystem access
-beyond an approved directory, secrets injected from the OS keychain as
-env vars only. Anything a session grants is approved by a human before it
+Gives an AI agent (or you) an ephemeral Linux environment on this machine —
+a VM on macOS, a rootless container on Linux — with network denied by
+default except an approved allowlist, no host filesystem access beyond an
+approved directory, and secrets injected from the OS keychain as env vars
+only. Anything a session grants is approved by a human before it
 boots; zero-grant sessions (no dir, network, registries, packages,
 secrets, or ports) start without the ceremony.
 
 Usage:
-  runanywhere sandbox <subcommand>   persistent sandbox sessions: boot a VM
-                                     once, exec in it repeatedly — preflight,
-                                     start, exec, install, logs, list, stop
+  runanywhere sandbox <subcommand>   persistent sandbox sessions: boot one
+                                     sandbox, exec in it repeatedly —
+                                     preflight, start, exec, install, logs,
+                                     list, stop
                                      (see "runanywhere sandbox help")
   runanywhere mcp [--log-file PATH]  serve the sandbox tools over MCP (stdio)
                                      for Claude Code, Claude Desktop, et al.
   runanywhere secret <subcommand>    store secrets in the OS keychain for
                                      sessions to inject by name (see
                                      "runanywhere secret help")
-  runanywhere selftest               boot a sandbox VM and verify exec + the
+  runanywhere selftest               boot a sandbox and verify exec + the
                                      egress policy end to end
   runanywhere version
 
@@ -73,6 +78,12 @@ func main() {
 	}
 	var err error
 	switch os.Args[1] {
+	case linuxns.InitArg:
+		// Not a subcommand: this is the Linux backend re-execing this
+		// binary as a sandbox's init, inside namespaces the parent already
+		// created for it. It talks to its parent over an inherited
+		// descriptor and never returns until the sandbox is over.
+		err = linuxns.RunInit()
 	case "sandbox":
 		err = cmdSandbox(ctx, os.Args[2:])
 	case "sandbox-daemon":
@@ -130,7 +141,13 @@ func cmdSelftest(ctx context.Context) error {
 	inst, err := backend.Create(ctx, sandbox.Spec{
 		AppName: "selftest",
 		RepoDir: repoDir,
-		Network: sandbox.NetworkPolicy{AllowHosts: []string{"example.com"}},
+		Network: sandbox.NetworkPolicy{
+			AllowHosts: []string{"example.com"},
+			// A host the session itself was never granted, so the two
+			// phases have different reach and the check below is about the
+			// phase rather than about the allowlist.
+			ProvisionHosts: []string{"www.google.com"},
+		},
 	})
 	if err != nil {
 		return err
@@ -152,8 +169,9 @@ func cmdSelftest(ctx context.Context) error {
 		return fmt.Errorf("selftest command exited with status %d", code)
 	}
 
-	// Phase 2: network policy. The provision phase reaches anywhere; the
-	// run phase must reach only the allowlist (example.com here).
+	// Phase 2: network policy. The provision phase reaches the provisioning
+	// hosts as well as the session's own; the run phase must reach only the
+	// session allowlist (example.com here).
 	curl := func(url string, phase sandbox.Phase) (int, error) {
 		return inst.Exec(ctx, sandbox.Command{
 			Shell:  fmt.Sprintf("curl -sS -m 10 -o /dev/null %s", url),
@@ -163,9 +181,9 @@ func cmdSelftest(ctx context.Context) error {
 		})
 	}
 	if code, err := curl("https://www.google.com", sandbox.PhaseProvision); err != nil || code != 0 {
-		return fmt.Errorf("provision-phase egress to google.com should work (status %d, err %v)", code, err)
+		return fmt.Errorf("provision-phase egress to a provisioning host should work (status %d, err %v)", code, err)
 	}
-	fmt.Println("Provision phase: open egress OK.")
+	fmt.Println("Provision phase: provisioning host reachable.")
 	if code, err := curl("https://example.com", sandbox.PhaseRun); err != nil || code != 0 {
 		inst.Exec(ctx, sandbox.Command{
 			Shell:  "sudo -n nft list ruleset; resolvectl dns 2>&1 | head -3; curl -v -m 8 -o /dev/null https://example.com 2>&1 | tail -8",
@@ -191,7 +209,7 @@ func cmdSelftest(ctx context.Context) error {
 		return err
 	}
 
-	fmt.Println("Selftest passed: VM booted, repo mounted, exec + network policy + detached processes + persistence verified.")
+	fmt.Println("Selftest passed: sandbox booted, repo mounted, exec + network policy + detached processes + persistence verified.")
 	return nil
 }
 
@@ -405,8 +423,11 @@ func selftestPersistence(ctx context.Context, backend sandbox.Backend) error {
 	if err := inst.Close(context.WithoutCancel(ctx)); err != nil {
 		return fmt.Errorf("stopping the environment: %w", err)
 	}
-	if _, err := os.Stat(filepath.Join(stateDir, "disk.img")); err != nil {
-		return fmt.Errorf("a persistent instance must keep its disk after Close: %w", err)
+	// What the durable state is called is the backend's business — a disk
+	// image on macOS, a directory layer on Linux. What the seam promises is
+	// that Close leaves it behind.
+	if entries, err := os.ReadDir(stateDir); err != nil || len(entries) == 0 {
+		return fmt.Errorf("a persistent instance must keep its state after Close (state dir %s is empty, err %v)", stateDir, err)
 	}
 	fmt.Println("Persistence: environment stopped, disk kept.")
 

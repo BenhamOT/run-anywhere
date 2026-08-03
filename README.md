@@ -11,15 +11,15 @@ else to install — no Docker, no WSL2, no runtimes.
 
 ## Quick start
 
-Requires macOS on Apple Silicon or Intel — see [platform
-support](#platform-support).
+Requires macOS on Apple Silicon or Intel, or Linux on x86-64 or arm64 — see
+[platform support](#platform-support).
 
 **1. Install** from the [releases
 page](https://github.com/BenhamOT/run-anywhere/releases):
 
 ```sh
 TAG=v0.1.0        # the tag from the releases page
-ARCH=darwin_arm64 # darwin_amd64 on an Intel Mac
+ARCH=darwin_arm64 # darwin_amd64 on an Intel Mac; linux_amd64 or linux_arm64 on Linux
 curl -fsSL -o runanywhere.tar.gz \
   "https://github.com/BenhamOT/run-anywhere/releases/download/${TAG}/runanywhere_${TAG}_${ARCH}.tar.gz"
 tar -xzf runanywhere.tar.gz && sudo mv runanywhere /usr/local/bin/
@@ -127,14 +127,32 @@ printf %s "$TOKEN" | runanywhere secret set --repo ./repo MY_TOKEN
 
 ## Platform support
 
-- **macOS** — the working backend: a real Linux VM on
-  Virtualization.framework (Ubuntu cloud image, APFS-cloned disks,
-  cloud-init, virtio-fs mounts, exec and port forwarding over SSH,
-  deny-by-default nftables egress).
-- **Linux** — the binary builds and the CLI runs, but there is no sandbox
-  backend yet, so `sandbox start` fails. Next on the roadmap.
-- **Windows** — planned after Linux, and the hardest place to honour
-  "installs nothing".
+Both backends give the same session surface, the same approval flow and the
+same Ubuntu 24.04 environment inside. They differ in what does the
+containing.
+
+- **macOS** — a real Linux VM on Virtualization.framework (Ubuntu cloud
+  image, APFS-cloned disks, cloud-init, virtio-fs mounts, exec and port
+  forwarding over SSH, deny-by-default nftables egress inside the guest).
+- **Linux** — a rootless container of kernel namespaces: user, mount, pid,
+  net, ipc and uts, with your account mapped to uid 0 inside and an
+  overlay of a shared Ubuntu base image as its root. Its network namespace
+  is empty — no interface, no route, no resolver — and the only way out is
+  a proxy whose every connection is checked against the approved allowlist
+  **by hostname**, on your side of the boundary.
+
+  Still nothing to install: no Docker, no runtime, not even a setuid
+  helper. What the kernel does need is unprivileged user namespaces
+  (Ubuntu 24.04+ ships an AppArmor policy that blocks them — RunAnywhere
+  says so and names the sysctl) and unprivileged overlayfs, i.e. Linux
+  5.11 or newer.
+- **Windows** — planned next, and the hardest place to honour "installs
+  nothing".
+
+The Linux boundary is namespaces rather than a VM, so the kernel is shared
+with the host: a weaker wall than macOS's, and the strongest one available
+without asking you to install a hypervisor. Its egress control is the
+stricter of the two.
 
 ## Development
 
@@ -143,11 +161,13 @@ printf %s "$TOKEN" | runanywhere secret set --repo ./repo MY_TOKEN
 go test ./... && go vet ./...
 ```
 
-Build with `scripts/build.sh`, not bare `go build` — the macOS backend needs
-the virtualization entitlement. Tests and vet run anywhere without it (they
-use an in-memory fake backend); anything touching the real VM path needs the
-signed binary plus `./runanywhere selftest`. Debugging notes for the VM
-backend are in [docs/sandbox-vz.md](docs/sandbox-vz.md#debugging).
+On macOS build with `scripts/build.sh`, not bare `go build` — that backend
+needs the virtualization entitlement. On Linux `go build` is enough; the
+sandbox needs no privilege at all. Tests and vet run anywhere (they use an
+in-memory fake backend); anything touching a real sandbox needs
+`./runanywhere selftest`, which exercises whichever backend the host has.
+Debugging notes are in [docs/sandbox-vz.md](docs/sandbox-vz.md#debugging)
+and [docs/sandbox-linuxns.md](docs/sandbox-linuxns.md).
 
 Conventions: single static Go binary, stdlib-only unless a dependency is
 boring and auditable, and containment beats convenience wherever the two pull

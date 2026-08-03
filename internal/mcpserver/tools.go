@@ -208,7 +208,7 @@ func sessionTools() []tool {
 		},
 		{
 			name: "sandbox_start",
-			description: "Boot a sandbox session (a local VM with the declared policy). Any policy that grants something — " +
+			description: "Boot a sandbox session (a local isolated environment with the declared policy: a VM on macOS, a rootless container on Linux). Any policy that grants something — " +
 				"a repo dir, network, registries, packages, secrets, capabilities, forwarded ports — requires the digest from preflight after the " +
 				"human approved the summary, and refuses to start if the policy changed. A zero-grant policy starts without " +
 				"a digest. Booting takes ~1–2 minutes (longer on first use while the guest image downloads).",
@@ -519,7 +519,7 @@ func sessionTools() []tool {
 		},
 		{
 			name: "sandbox_stop",
-			description: "Stop a session: tear its VM down and remove its state. Also cleans up sessions whose daemon died. " +
+			description: "Stop a session: tear its sandbox down and remove its state. Also cleans up sessions whose daemon died. " +
 				"A session started with persist=true is parked instead of removed — its disk is kept for sandbox_resume, " +
 				"and only sandbox_destroy deletes it.",
 			schema: schema([]string{"name"}, nameProp()),
@@ -619,7 +619,7 @@ func sessionTools() []tool {
 		},
 		{
 			name: "sandbox_write_file",
-			description: "Write a file into a running session's workspace (the directory mounted at /app in the VM). " +
+			description: "Write a file into a running session's workspace (the directory mounted at /app in the sandbox). " +
 				"Path is workspace-relative; parent directories are created. Content is UTF-8 text, or base64 with " +
 				"encoding=\"base64\". Max 8 MB per transfer.",
 			schema: schema([]string{"name", "path", "content"}, merge(nameProp(), map[string]any{
@@ -656,7 +656,7 @@ func sessionTools() []tool {
 		},
 		{
 			name: "sandbox_read_file",
-			description: "Read a file from a running session's workspace (the directory mounted at /app in the VM). " +
+			description: "Read a file from a running session's workspace (the directory mounted at /app in the sandbox). " +
 				"Text comes back verbatim; binary content comes back base64-encoded and marked as such. Max 8 MB.",
 			schema: schema([]string{"name", "path"}, merge(nameProp(), map[string]any{
 				"path": map[string]any{"type": "string", "description": "Workspace-relative path to read."},
@@ -715,7 +715,7 @@ func sessionTools() []tool {
 		},
 		{
 			name: "execute_code",
-			description: "Run a code snippet in an isolated local VM: no network, no secrets, no host filesystem access — " +
+			description: "Run a code snippet in an isolated local sandbox: no network, no secrets, no host filesystem access — " +
 				"a zero-grant sandbox session, so no human approval is needed. The first call boots the session " +
 				"(up to ~2 minutes; longer if the guest image must download); later calls reuse it until it idles out. " +
 				"Output is the last 64 KB; have the code write bigger results to files and fetch them with " +

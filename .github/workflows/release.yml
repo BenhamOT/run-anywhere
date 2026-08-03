@@ -135,7 +135,7 @@ jobs:
       - name: Build
         env:
           GOARCH: ${{ matrix.arch }}
-          CGO_ENABLED: "0" # vz backend is darwin-only; linux binary is pure Go
+          CGO_ENABLED: "0" # the linux backend is namespaces + syscalls, all pure Go
         run: |
           go build -trimpath \
             -ldflags "-X main.version=${GITHUB_REF_NAME#v}" \
