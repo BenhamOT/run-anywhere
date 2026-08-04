@@ -1,13 +1,43 @@
-# RunAnywhere
+# RunAnywhere — a local sandbox for AI coding agents
 
-**The sandbox your AI agent runs code in — locally, on your machine, with
-nothing else on it touched.**
+[![Release](https://img.shields.io/github/v/release/BenhamOT/run-anywhere?sort=semver)](https://github.com/BenhamOT/run-anywhere/releases)
+[![License: Apache 2.0](https://img.shields.io/badge/license-Apache%202.0-blue)](LICENSE)
+[![Go 1.25+](https://img.shields.io/badge/go-1.25%2B-00ADD8?logo=go&logoColor=white)](go.mod)
+[![Platform: macOS and Linux](https://img.shields.io/badge/platform-macOS%20%7C%20Linux-lightgrey)](#platform-support)
 
-RunAnywhere gives a coding agent — Claude Code, Codex, any MCP client — an
-ephemeral Linux VM on your own machine to execute code in: network denied by
-default, no host filesystem access beyond a directory a human approved,
-secrets scoped per-checkout in the OS keychain. One static binary, nothing
-else to install — no Docker, no WSL2, no runtimes.
+**Give an AI coding agent — [Claude Code](https://claude.com/claude-code),
+Codex, Cursor, or any other MCP client — an ephemeral Linux sandbox on your own
+machine to execute code in, instead of running it on your laptop.** Network
+denied by default, no host filesystem access beyond a directory a human
+approved, secrets scoped per-checkout in the OS keychain. One static Go binary
+and nothing else to install: no Docker, no WSL2, no container runtime, no cloud
+account.
+
+AI assistants made it trivial to produce code and no easier to trust it. There
+is now far more code worth running than there is code worth reading first, and
+RunAnywhere is the local answer to the gap: a sandbox an agent can drive
+itself, with the one decision that matters — what it may touch — left to you.
+
+- **Nothing to install but the binary** — no Docker Desktop, no WSL2, no
+  hypervisor to set up. RunAnywhere brings its own isolation layer.
+- **Deny-by-default network egress** — the sandbox reaches only the hosts a
+  human granted, and package registries are a grant of their own rather than
+  an open door.
+- **Approval with a digest** — the agent proposes a policy, you read a plain
+  summary of it, and nothing boots until you approve. No flag skips it.
+- **Real isolation** — a Linux VM on Virtualization.framework on macOS;
+  rootless kernel namespaces on Linux. [Details](#platform-support).
+- **Runtimes on demand** — `python3`, `python+uv`, `node`, `go`, `rust`,
+  `ruby`, `bash`, with `pip` / `npm` / `gem` installs behind the same approval.
+- **Secrets from the OS keychain** — injected into the sandbox by name, never
+  written to disk, argv, or MCP traffic.
+- **Local and free** — Apache 2.0, no metering, no API key, no account. Your
+  code and your credentials never leave the machine.
+
+**Contents** — [Quick start](#quick-start) · [What the agent
+gets](#what-the-agent-gets) · [Approval](#approval) · [CLI](#cli) · [Platform
+support](#platform-support) · [How it compares](#how-it-compares) ·
+[FAQ](#faq) · [Development](#development)
 
 ## Quick start
 
@@ -153,6 +183,79 @@ The Linux boundary is namespaces rather than a VM, so the kernel is shared
 with the host: a weaker wall than macOS's, and the strongest one available
 without asking you to install a hypervisor. Its egress control is the
 stricter of the two.
+
+## How it compares
+
+|                    | RunAnywhere                              | Cloud sandboxes (E2B, Daytona, Modal)   | Docker / devcontainers                 |
+| ------------------ | ---------------------------------------- | --------------------------------------- | -------------------------------------- |
+| Where code runs    | your machine                             | someone else's                          | your machine                           |
+| To install first   | one static binary                        | nothing — but an account and an API key | a container runtime                    |
+| Cost               | free, unmetered                          | billed per second of runtime            | free                                   |
+| Network egress     | denied by default, human-approved hosts  | generally open                          | open unless you configure otherwise    |
+| Host filesystem    | one approved directory                   | n/a — nothing of yours is there         | whatever you bind-mount                |
+| Secrets            | OS keychain, injected by name            | uploaded to the provider                | your problem                           |
+| Driven by          | an agent over MCP, or you at a terminal  | an SDK, usually from your own service   | you                                    |
+
+Cloud sandboxes win on convenience and on scale, and if your workload belongs
+in a data centre they are the better tool. RunAnywhere is for the case they do
+not serve: an agent working on *your* checkout, on *your* machine, where
+shipping the repo and its credentials to a third party is the thing you were
+trying to avoid. Containers are the closest local comparison, but they ask you
+to install and run a container stack first — which is exactly the step this
+project exists to remove.
+
+## FAQ
+
+### Do I need Docker?
+
+No — and you cannot substitute it. RunAnywhere brings its own isolation layer:
+a Virtualization.framework VM on macOS, rootless kernel namespaces on Linux.
+The only thing you install is the binary.
+
+### How do I sandbox Claude Code?
+
+Register the MCP server (`claude mcp add runanywhere -- runanywhere mcp`), then
+add the [`use-runanywhere`
+skill](.claude/skills/use-runanywhere/SKILL.md) so the agent reaches for the
+sandbox on its own instead of waiting to be told. See [Quick
+start](#quick-start).
+
+### Can the sandbox reach the internet?
+
+Only where you allowed it. Egress is denied by default; a human grants
+specific hosts, or `--registries` to grant that runtime's package registries
+(pypi, npm, rubygems) and nothing else. See [docs/egress.md](docs/egress.md).
+
+### Can the agent read the rest of my filesystem?
+
+No. The sandbox sees one directory you approved, mounted at `/app`, plus its
+own throwaway disk. A session that names no directory gets a private scratch
+workspace that dies with it.
+
+### Does my code leave my machine?
+
+No. There is no cloud service, no telemetry, and no LLM call anywhere in
+RunAnywhere — the agent reasons on its side of the boundary, and the sandbox
+runs on yours.
+
+### Is it safe to run code I have not read?
+
+That is what it is built for, and the honest answer is "as safe as the
+boundary you approved". The containment is deliberately legible rather than
+absolute: [known gaps](CLAUDE.md) are written down, the macOS backend is a
+full VM, and the Linux backend shares the host kernel. Read [platform
+support](#platform-support) and decide with that in front of you.
+
+### Does it work on Windows?
+
+Not yet — it is the next backend, and the hardest place to keep the
+"installs nothing" promise.
+
+### What happens on the first run?
+
+macOS downloads a ~600 MB Ubuntu cloud image once and caches it; Linux fetches
+a ~30 MB base rootfs and prepares it inside a sandbox of its own. Run
+`runanywhere selftest` to warm the cache and verify the whole path end to end.
 
 ## Development
 
