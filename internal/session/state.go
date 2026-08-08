@@ -56,6 +56,11 @@ type State struct {
 	// on every boot. Nil for ephemeral sessions, whose disk never lasts
 	// long enough for the question to arise.
 	Provisioned *Provisioned `json:"provisioned,omitempty"`
+	// Updated is when this box's policy was last re-approved and changed by
+	// `sandbox update`. Zero for a box still running the policy it was
+	// started with. The session log carries the digests it moved between; this
+	// is the part `sandbox list` can show without reading it.
+	Updated time.Time `json:"updated,omitempty"`
 	// Stopped is when a persistent environment was last parked.
 	Stopped time.Time `json:"stopped,omitempty"`
 	// StopReason says why it was parked (see the Stop* constants). An
@@ -77,6 +82,11 @@ const (
 	StopIdle       = "idle"      // no client contact and nothing running
 	StopMaxAge     = "max-age"   // the hard lifetime cap
 	StopTerminated = "terminated"
+	// StopForUpdate is the stop half of `sandbox update`: the box is coming
+	// straight back under a newly approved policy. It is recorded like any
+	// other reason so a box parked by an update that then failed to boot says
+	// why it is off, rather than looking like an ordinary stop.
+	StopForUpdate = "update"
 )
 
 // Provisioned is the toolchain state baked into a persistent environment's

@@ -29,7 +29,9 @@ A session is a **fixed, human-approved policy** (`session.Spec`) plus one VM hel
 
 Alongside these are lifecycle verbs that grant nothing: `pause`/`resume` (suspend the guest and bring it back — `resume` also boots a stopped persistent environment, re-using the spec it already recorded), `stop` (removes an ephemeral session, parks a persistent one), and `destroy` (the only thing that deletes a durable environment).
 
-**Managed processes** are the other half of the surface, and grant nothing either: an `exec` runs a command and waits for it to end, while `sandbox process start|stop|list|logs` (MCP: `start_process` / `stop_process` / `list_processes` / `process_logs`) is for the work that is *supposed* to keep running — a dev server, a worker. A process gets a name, its own log inside the guest, a status probed from the guest rather than remembered, and an off switch; it stays out of the exec queue, and a session with one running does not idle out. It runs the commands an exec could already run under the same approved policy, so it is absent from `ZeroGrant`/`Digest`/`Render`'s grant lines — the one exception being `--autostart` (replay on every boot of a `--persist` environment), which is opt-in per process, named on a persistent environment's approval screen, and logged by name on every boot that replays it.
+One verb does the opposite and is the exception that proves the rule: **`update`** (MCP `preflight_update` / `sandbox_update`) moves an existing box onto a *newly approved* policy and restarts it under that policy. A policy is fixed for the life of a boot, not of an environment — so an edit is a fresh approval plus a fresh instance, never a mutation of a running one. Only the fields passed change (an edit that reset the rest would revoke by omission), approval is never waived (even a narrowing update re-binds a disk written under the old policy), the approval token is a digest of the *transition* rather than of the destination, and dropping `--persist` is refused because that would delete a disk only `destroy` may.
+
+**Managed processes** are the other half of the surface, and grant nothing either: an `exec` runs a command and waits for it to end, while `sandbox process start|stop|list|logs` (MCP: `start_process` / `stop_process` / `list_processes` / `process_logs`) is for the work that is *supposed* to keep running — a dev server, a worker. A process gets a name, its own log inside the guest, a status probed from the guest rather than remembered, and an off switch; it stays out of the exec queue, and a session with one running does not idle out. It runs the commands an exec could already run under the same approved policy, so it is absent from `ZeroGrant`/`Digest`/`Render`'s grant lines — the one exception being `--autostart` (replay on every boot of a `--persist` environment), which is opt-in per process, named on a persistent environment's approval screen, logged by name on every boot that replays it, and — since 2026-08-05 — gated on an explicit `--confirm-autostart` / `confirm_autostart` when it is switched ON for such an environment, enforced in the daemon so no surface can be the weak one. `process edit` changes what a process is (command, ready port, autostart) without touching what is running, and `process restart` is the apply step — also the answer to "the code changed but the server is still the old one".
 
 Approval has two forms, same facts: the interactive TTY prompt on `sandbox start`, or the agent path — `sandbox preflight [--json]` emits the summary + a spec digest, a human approves in the agent's conversation, and `start --approved=<digest>` refuses on drift. A **zero-grant** spec (nothing granted at all) starts with no ceremony — that is what makes `execute_code` a single tool call. `confirm` hard-fails on non-TTY stdin; there is no approval-skipping flag. Once running, no exec can widen the policy; mid-session package installs (`sandbox install` / `install_packages`) are permitted only when the approved policy already allows registries.
 
@@ -220,7 +222,75 @@ The project is a working end-to-end agent sandbox on macOS and Linux. The per-pa
    on a headless box — has no keyring for it to talk to and supplies
    secrets by environment already, which works today. Untested credential
    code was the worse trade.
-10. ⬜ Windows backend; then prebuilt per-stack base images, memory/disk
+10. ✅ Editing a box that already exists (2026-08-05) — the missing verb:
+    everything before this could create a box and destroy one, so an
+    environment that turned out to need one more host was a rebuild, and a
+    persistent one was a rebuild the human had to be talked into.
+    `sandbox update <name>` (MCP `preflight_update` / `sandbox_update`)
+    re-approves a policy and restarts the box under it.
+    The shape follows from two facts already in the code. First, **a policy
+    can only take effect on a fresh instance**: both backends latch the
+    run-phase allowlist on the first run-phase command and never lift it,
+    and secrets and the mount are fixed at `Create`. So an update stops the
+    box and boots it again — there is deliberately no "apply what we can,
+    live" path, because a policy half in force is a policy nobody approved.
+    Second, **a persistent disk is bound to the digest that created it**
+    (`claim` refuses anything else), so an update is precisely the act of
+    re-binding it, and is built as the one caller allowed to: it carries the
+    box's durable bookkeeping over (`Created`, `Workspace`, `Provisioned`,
+    `Processes`) and writes the new policy's digest, but only after a human
+    approved that specific move. Hence `Spec.UpdateDigest(prev)` — a digest
+    of the **transition** (session name + from-digest + to-digest), so an
+    approval cannot be replayed against another box or against one that has
+    since moved — and `Spec.RenderUpdate`, which leads with the diff
+    (`DiffSpecs`/`Widens`, since nobody spots one new host in a list of nine)
+    and then states what a human cannot see at all: the disk carries old
+    state into the new policy, a dropped package stays installed on an
+    existing disk, and autostarted processes run under the new policy on the
+    restart the update performs. Approval is never waived here — not for a
+    narrowing update, not for a zero-grant session — and dropping `--persist`
+    is refused outright rather than becoming a second way to delete a disk.
+    Only the fields passed change, on both surfaces, for the same reason
+    `Autostart` is a `*bool`: on the CLI via `flag.Visit`
+    (`specFlagSet.apply`), over MCP by reading key presence off the raw JSON
+    (`plannedUpdate`), because an absent field and a zero value are otherwise
+    the same thing and an omission is the one change an approval screen
+    cannot show. An ephemeral session survives its own update — the stop half
+    (`stopKeeping`, the `keep` flag on the stop op) leaves the session dir
+    behind so the `/app` workspace and the process records are still there for
+    the boot that follows, where an ordinary stop would have deleted them.
+    Alongside it, the same edit-then-apply split for the work inside the box:
+    `process edit` changes a process's command / ready port / autostart
+    without touching what is running (and is the only way to change one that
+    is currently up, since `start` refuses that), and `process restart` is the
+    apply step — one op rather than stop+start, so a restarted process is
+    *running* rather than stopped-then-started and an autostart replay still
+    brings it back. It is also the answer to the failure agents hit
+    constantly: a file written to `/app` or a package just installed is
+    invisible to a server that started before it. Arming autostart on a
+    persistent environment now needs `--confirm-autostart` /
+    `confirm_autostart`, checked in the daemon rather than in each surface.
+    Covered against the fake backend: the re-bind (and that the policy the
+    box was updated *away from* can no longer re-attach), provisioning and
+    processes surviving, an ephemeral workspace surviving, the refusal to drop
+    persistence, the diff's widen/narrow classification, and — in
+    `cmd/runanywhere` — an update-command round trip in the shape of
+    `TestStartCommandRoundTrip`, which for a delta has one more thing to
+    catch: a field the printed command forgets does not vanish, it silently
+    keeps its old value.
+    Two bugs from this step are worth remembering, because neither was
+    visible by reading. (a) `specFlags` was refactored into a struct holding
+    `*stringList`/`*intList`, initialised as `&stringList{}` — an EMPTY slice,
+    not a nil one. The digest is JSON, so every package-less spec started
+    digesting `[]` instead of `null`, and the printed `start` command refused
+    its own `--approved` value; `TestStartCommandRoundTrip` caught it
+    immediately. Use `new(stringList)`. (b) `CheckUpdatable` was only called
+    at apply time, so `update --persist=false --dry-run` rendered a full
+    approval screen — including the "disk is KEPT" line that dropping
+    `--persist` is precisely the falsification of — spent the human's yes, and
+    only then failed. Both surfaces now call it before rendering anything, and
+    `Update` still calls it too.
+11. ⬜ Windows backend; then prebuilt per-stack base images, memory/disk
     caps, save/restore, real signing/notarization, Wasm tier exploration.
 
 **Removed (2026-07-23): the `runanywhere.md` manifest and the
@@ -459,7 +529,12 @@ them need a Linux kernel to be wrong.
   boot, never a number compared across one.
 - A managed process is not a grant, and must not become one: it runs the
   commands an exec could already run under the approved policy, so nothing
-  about it belongs in `ZeroGrant`, `Digest`, or `Render`'s grant lines. What
+  about it belongs in `ZeroGrant`, `Digest`, or `Render`'s grant lines. The
+  one setting that comes close — arming autostart on a persistent
+  environment — is gated in the **daemon** (`checkAutostart`), not in the CLI
+  and the MCP server separately; a socket client is a socket client, and two
+  copies of a check is how one of them ends up weaker. Any future
+  per-process setting a human should be asked about goes there too. What
   it *did* change is what an existing approval line means — a persistent
   environment can now be given work that runs on every boot — so `Render`
   says so, and autostart stays opt-in per process. Keep both halves: the
@@ -516,6 +591,36 @@ them need a Linux kernel to be wrong.
   handed to a session approved under another. `Persist` is therefore in the
   digest payload too, so dropping it is a mismatch rather than a silent
   delete: a durable environment is only ever removed by `sandbox destroy`.
+- **`session.Update` is the only thing that may re-bind that disk, and the
+  `updating` flag through `claim` is the only way it does.** Keep both halves
+  of why it is safe: a human approved *this specific transition* (the digest
+  covers session name + from + to, so it cannot be replayed against another
+  box or a box that has since moved), and the summary they saw stated what is
+  being carried across rather than only what the destination policy allows.
+  An update that skipped either would be exactly the escalation `claim`
+  exists to refuse, wearing a verb. Corollaries worth not re-deriving: never
+  waive approval for an update (a narrowing one still carries old state into
+  a new policy, and a zero-grant destination is not a zero-grant *move*);
+  never let an update turn `Persist` off (`checkUpdatable`), or `update`
+  becomes a second `destroy` that deletes a disk without saying so; and write
+  the new digest to `state.json` before booting, so every later boot is
+  checked against what was actually approved.
+- A refusal belongs before the approval screen, not only before the apply.
+  `session.CheckUpdatable` is exported for exactly that: every surface calls
+  it as soon as it knows the target and the new policy, because a summary
+  shown for a change that cannot happen has already spent the human's
+  attention — and in the one case there is, it spends it on a screen that
+  says the opposite of what the edit would do. `Update` re-checks, because the
+  guarantee belongs to the operation rather than to whoever asked for it.
+- An edit changes only what the caller mentioned. Both surfaces have to
+  distinguish "not passed" from "passed as the zero value" — `flag.Visit` on
+  the CLI (`specFlagSet.apply`), key presence in the raw JSON over MCP
+  (`plannedUpdate`) — for the same reason `Autostart` is a `*bool`: an edit
+  that reset unmentioned fields would revoke grants by omission, and an
+  omission is the one change an approval screen cannot show. A repeatable
+  flag that empties a list has to be emitted in its clearing form (`--pkg=`),
+  and a cleared list must be nil rather than an empty slice, because the
+  digest is JSON and `null` is not `[]`.
 - `Command.Phase` — not a per-command grant — selects which of the approved
   `NetworkPolicy`'s host sets a command runs under. The session daemon sets
   `PhaseProvision` on toolchain and boot-install steps and `PhaseRun` on
@@ -547,7 +652,12 @@ them need a Linux kernel to be wrong.
   places that *describe* the grant set in prose and drift silently because
   no test reads them: `sandboxUsage` in `cmd/runanywhere/sandboxcmd.go`
   (its zero-grant sentence and policy-flag list) and the
-  `use-runanywhere` skill. Capabilities shipped without either, so the
+  `use-runanywhere` skill. A grant type now also has to survive being
+  *edited*: `specFlagSet.apply` (CLI) and `plannedUpdate` (MCP) each need a
+  line for it, or `sandbox update` will silently drop it from any spec it
+  touches, and `DiffSpecs` needs one too or the change will not appear on the
+  screen that approves it. `TestUpdateCommandRoundTrip` is the guard, and new
+  fields belong in its table. Capabilities shipped without either, so the
   skill told agents a `--capability` session was zero-grant and needed no
   approval; the usage text still described the pre-scoping `--registries`.
   A grant an agent never learns about is a grant it will not put in front
@@ -576,7 +686,10 @@ them need a Linux kernel to be wrong.
   and `Digest()` match what was approved; keep new spec fields in that
   table. MCP needs none of this — its `preflight` returns `Render()` plus
   the digest and the agent re-sends its own arguments, so there is no
-  reconstruction to drift.
+  reconstruction to drift. `makeSessionUpdate` is the same contract for
+  `sandbox update`, with one extra trap: its command is a *delta*, so a flag
+  it forgets does not merely default — it leaves the box's existing value in
+  place under a summary that said the value changed.
 - The digest is a function of the *grants*, never of their spelling. Any
   grant expressed as a name gets canonicalised in `Validate` **in place**
   (so Render and the preflight flag list show what the digest covers) AND

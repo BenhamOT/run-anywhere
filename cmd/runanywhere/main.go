@@ -52,7 +52,7 @@ Usage:
   runanywhere sandbox <subcommand>   persistent sandbox sessions: boot one
                                      sandbox, exec in it repeatedly —
                                      preflight, start, exec, install, logs,
-                                     list, stop
+                                     list, update, stop
                                      (see "runanywhere sandbox help")
   runanywhere mcp [--log-file PATH]  serve the sandbox tools over MCP (stdio)
                                      for Claude Code, Claude Desktop, et al.
@@ -66,6 +66,10 @@ Usage:
 Approval is deliberate: there is no flag that skips it. Interactive
 starts prompt on a real terminal; agents use sandbox preflight → a human
 approves in their conversation → sandbox start --approved=<digest>.
+Changing what an existing sandbox may reach goes the same way, and is never
+waived: sandbox update <name> --dry-run → a human approves → the printed
+sandbox update --approved=<digest>, which restarts the box under the policy
+they just read.
 `
 
 func main() {

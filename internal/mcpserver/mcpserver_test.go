@@ -89,6 +89,9 @@ func TestInitializeAndToolsList(t *testing.T) {
 		"sandbox_write_file": false, "sandbox_read_file": false,
 		"sandbox_list_files": false, "execute_code": false,
 		"install_packages": false,
+		// Editing a box that already exists, and the work running inside it.
+		"preflight_update": false, "sandbox_update": false,
+		"edit_process": false, "restart_process": false,
 	}
 	for _, tl := range tools {
 		want[tl.(map[string]any)["name"].(string)] = true
@@ -209,6 +212,129 @@ func TestStartAboveZeroGrantRequiresApproval(t *testing.T) {
 	}
 	if !strings.Contains(text, "approval") {
 		t.Errorf("error should point at the approval flow: %s", text)
+	}
+}
+
+// An update names an existing box, so both update tools have to say clearly
+// that there isn't one rather than inventing a policy from defaults.
+func TestUpdateToolsNeedAnExistingSession(t *testing.T) {
+	t.Setenv("RUNANYWHERE_SESSION_ROOT", t.TempDir())
+	h := newHarness(t)
+
+	for _, tool := range []string{"preflight_update", "sandbox_update"} {
+		text, isErr := resultText(t, h.call(1, "tools/call", map[string]any{
+			"name": tool,
+			"arguments": map[string]any{
+				"name":        "ghost",
+				"allow_hosts": []string{"example.com"},
+				"approved":    "sha256:whatever",
+			},
+		}))
+		if !isErr || !strings.Contains(text, "no session named") {
+			t.Errorf("%s on a session that does not exist = %q (isError=%v)", tool, text, isErr)
+		}
+	}
+
+	// And with no name at all, since sandbox_start's default would silently
+	// point an edit at a box called "work".
+	text, isErr := resultText(t, h.call(2, "tools/call", map[string]any{
+		"name":      "preflight_update",
+		"arguments": map[string]any{"allow_hosts": []string{"example.com"}},
+	}))
+	if !isErr || !strings.Contains(text, "name is required") {
+		t.Errorf("preflight_update with no name = %q (isError=%v)", text, isErr)
+	}
+}
+
+// sandbox_update must never be the tool that skips the human, and unlike
+// sandbox_start it has no zero-grant exemption to fall through to.
+func TestUpdateAlwaysNeedsApproval(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("RUNANYWHERE_SESSION_ROOT", root)
+	h := newHarness(t)
+
+	// A session that exists on disk is enough: the approval gate is checked
+	// before anything is booted or stopped.
+	spec := session.Spec{Name: "work", ForwardPorts: []int{8080}}
+	if err := spec.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(session.Dir(root, "work"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := session.SaveState(root, &session.State{Spec: spec, Status: session.StatusStopped}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Narrowing the policy — dropping the forwarded port — is still an update
+	// that needs a yes, because the box carries old state into the new policy.
+	text, isErr := resultText(t, h.call(1, "tools/call", map[string]any{
+		"name": "sandbox_update",
+		"arguments": map[string]any{
+			"name":          "work",
+			"forward_ports": []int{},
+		},
+	}))
+	if !isErr || !strings.Contains(text, "approval") {
+		t.Errorf("an update with no approved digest = %q (isError=%v), want a refusal naming the approval flow", text, isErr)
+	}
+
+	// A digest the human never saw fails closed too.
+	text, isErr = resultText(t, h.call(2, "tools/call", map[string]any{
+		"name": "sandbox_update",
+		"arguments": map[string]any{
+			"name":          "work",
+			"forward_ports": []int{},
+			"approved":      "sha256:not-what-the-human-saw",
+		},
+	}))
+	if !isErr || !strings.Contains(text, "digest") {
+		t.Errorf("an update with a stale digest = %q (isError=%v)", text, isErr)
+	}
+}
+
+// Only the fields sent may change: an omitted field must keep what the box
+// has, or an edit revokes grants nobody was asked about.
+func TestUpdateTouchesOnlyWhatItIsSent(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("RUNANYWHERE_SESSION_ROOT", root)
+	h := newHarness(t)
+
+	spec := session.Spec{
+		Name:         "work",
+		AllowHosts:   []string{"example.com"},
+		ForwardPorts: []int{8080},
+		SecretNames:  []string{"TOKEN"},
+	}
+	if err := spec.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(session.Dir(root, "work"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := session.SaveState(root, &session.State{Spec: spec, Status: session.StatusStopped}); err != nil {
+		t.Fatal(err)
+	}
+
+	text, isErr := resultText(t, h.call(1, "tools/call", map[string]any{
+		"name": "preflight_update",
+		"arguments": map[string]any{
+			"name":        "work",
+			"allow_hosts": []string{"example.com", "api.github.com"},
+		},
+	}))
+	if isErr {
+		t.Fatalf("preflight_update failed: %s", text)
+	}
+	// The host it was sent moved…
+	if !strings.Contains(text, "api.github.com") {
+		t.Errorf("summary does not mention the added host:\n%s", text)
+	}
+	// …and the grants it was not sent are still there.
+	for _, keep := range []string{"TOKEN", "8080"} {
+		if !strings.Contains(text, keep) {
+			t.Errorf("an unmentioned grant (%s) was dropped by the update:\n%s", keep, text)
+		}
 	}
 }
 

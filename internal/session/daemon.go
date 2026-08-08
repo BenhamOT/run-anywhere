@@ -28,7 +28,8 @@ import (
 type request struct {
 	// Op is "ping", "exec", "install", "pause", "resume", "stop",
 	// "write_file", "read_file", "list_files", "start_process",
-	// "stop_process", "list_processes", "process_logs".
+	// "stop_process", "restart_process", "edit_process", "list_processes",
+	// "process_logs".
 	Op    string `json:"op"`
 	Shell string `json:"shell,omitempty"`
 	// Packages is the package list for the install op.
@@ -48,8 +49,22 @@ type request struct {
 	// ReadyPort is the guest port start_process waits for before it
 	// reports the process started.
 	ReadyPort int `json:"ready_port,omitempty"`
+	// ConfirmAutostart is the caller's assertion that a human agreed to this
+	// process running unattended on every boot of a persistent environment.
+	// The daemon requires it before it will ARM autostart on such a box, and
+	// the check lives here rather than in the CLI and the MCP server because
+	// a socket client is a socket client: one enforcement point, like the
+	// digest check the MCP server does server-side. Disarming needs nothing.
+	ConfirmAutostart bool `json:"confirm_autostart,omitempty"`
 	// Lines bounds a process_logs reply.
 	Lines int `json:"lines,omitempty"`
+	// Keep asks a stop to leave the session dir in place — the workspace,
+	// the recorded processes, and a persistent environment's disk — because
+	// the caller is about to boot from it again. `sandbox update` is the only
+	// thing that sets it: for a persistent environment a stop already keeps
+	// the dir, and for an ephemeral one this is the difference between
+	// "restarted under a new policy" and "deleted".
+	Keep bool `json:"keep,omitempty"`
 }
 
 type frame struct {
@@ -335,6 +350,7 @@ type daemon struct {
 	stateMu  sync.Mutex // guards state, which pause/resume mutate while clients read it
 	state    *State
 	paused   bool
+	keep     bool // a stop that must leave the session dir behind (an update)
 	activity chan struct{}
 	stopOnce sync.Once
 	stop     chan struct{}
@@ -439,7 +455,16 @@ func (d *daemon) shutdown(ln net.Listener, reason string) {
 	ln.Close()
 	d.inst.Close(context.WithoutCancel(d.ctx))
 	name := d.state.Spec.Name
-	if !d.state.Spec.Persist {
+	// An update's stop is the exception: the box is coming straight back under
+	// a newly approved policy, and the dir is what it comes back from. For an
+	// ephemeral session that dir holds the /app workspace and the record of
+	// its processes — deleting them here would make an edit to the policy an
+	// unannounced way to lose the files the session was working on.
+	keeping := d.keeping()
+	if keeping {
+		reason = StopForUpdate
+	}
+	if !d.state.Spec.Persist && !keeping {
 		Remove(d.root, name)
 		return
 	}
@@ -454,7 +479,27 @@ func (d *daemon) shutdown(ln net.Listener, reason string) {
 	if err := SaveState(d.root, d.state); err != nil {
 		fmt.Printf("[session %s] recording stopped state: %v\n", name, err)
 	}
-	fmt.Printf("[session %s] parked (%s) — disk kept in %s\n", name, reason, VMDir(d.root, name))
+	if d.state.Spec.Persist {
+		fmt.Printf("[session %s] parked (%s) — disk kept in %s\n", name, reason, VMDir(d.root, name))
+	} else {
+		// No disk to name: what survives here is the workspace and the
+		// bookkeeping, and only until the update boots from them again.
+		fmt.Printf("[session %s] stopped (%s) — workspace and process records kept in %s\n", name, reason, Dir(d.root, name))
+	}
+}
+
+// keeping and setKeep carry the one bit a stop request can change about how
+// the shutdown behaves.
+func (d *daemon) keeping() bool {
+	d.stateMu.Lock()
+	defer d.stateMu.Unlock()
+	return d.keep
+}
+
+func (d *daemon) setKeep() {
+	d.stateMu.Lock()
+	defer d.stateMu.Unlock()
+	d.keep = true
 }
 
 func (d *daemon) touch() {
@@ -488,6 +533,11 @@ func (d *daemon) handle(conn net.Conn) {
 	case "ping":
 		enc.Encode(frame{OK: true, State: d.snapshot(), Done: true})
 	case "stop":
+		// Recorded before the stop is signalled, so the shutdown that reads it
+		// cannot race the request that asked for it.
+		if req.Keep {
+			d.setKeep()
+		}
 		enc.Encode(frame{OK: true, Done: true})
 		d.stopOnce.Do(func() { close(d.stop) })
 	case "pause":
@@ -505,9 +555,13 @@ func (d *daemon) handle(conn net.Conn) {
 	case "list_files":
 		d.listFiles(enc, req.Path)
 	case "start_process":
-		d.startProcess(conn, enc, req.Process, req.Shell, req.Autostart, req.ReadyPort)
+		d.startProcess(conn, enc, req.Process, req.Shell, req.Autostart, req.ReadyPort, req.ConfirmAutostart)
 	case "stop_process":
 		d.stopProcess(conn, enc, req.Process)
+	case "restart_process":
+		d.restartProcess(conn, enc, req.Process)
+	case "edit_process":
+		d.editProcess(enc, req.Process, req.Shell, req.Autostart, req.ReadyPort, req.ConfirmAutostart)
 	case "list_processes":
 		d.listProcesses(enc)
 	case "process_logs":
@@ -676,7 +730,7 @@ func (d *daemon) stream(conn net.Conn, enc *lockedEncoder, shell string, phase s
 // would leave the session with no lane for the commands an agent runs
 // against it, which is the whole reason `nohup … &` inside an exec is the
 // wrong shape.
-func (d *daemon) startProcess(conn net.Conn, enc *lockedEncoder, name, command string, autostart *bool, readyPort int) {
+func (d *daemon) startProcess(conn net.Conn, enc *lockedEncoder, name, command string, autostart *bool, readyPort int, confirmAutostart bool) {
 	if err := ValidateProcessName(name); err != nil {
 		enc.Encode(frame{Done: true, Exit: -1, Error: err.Error()})
 		return
@@ -737,6 +791,10 @@ func (d *daemon) startProcess(conn net.Conn, enc *lockedEncoder, name, command s
 	// undo a setting the human was asked about.
 	if autostart != nil {
 		proc.Autostart = *autostart
+	}
+	if err := d.checkAutostart(recorded, proc, confirmAutostart); err != nil {
+		enc.Encode(frame{Done: true, Exit: -1, Error: err.Error()})
+		return
 	}
 	execCtx, cancel := context.WithCancel(d.ctx)
 	defer cancel()
@@ -839,6 +897,183 @@ func (d *daemon) stopProcess(conn net.Conn, enc *lockedEncoder, name string) {
 	fmt.Printf("[session %s] process %q stopped\n", session, name)
 	enc.Encode(frame{OK: true, Done: true, Processes: []ProcessStatus{{
 		ManagedProcess: *proc, State: ProcStopped,
+	}}})
+}
+
+// checkAutostart is the one piece of ceremony a managed process has.
+//
+// A process grants nothing — it runs what an exec could already run — and
+// nothing about it belongs in the digest. Autostart on a persistent
+// environment is the exception the approval screen already names: agent-authored
+// code that runs on every boot with nobody watching. Arming that is the single
+// process decision a human should have been asked about, so the daemon requires
+// the caller to say the human agreed. Disarming, editing a command, and every
+// process on an ephemeral session need nothing: an ephemeral box has no next
+// boot to replay anything on.
+func (d *daemon) checkAutostart(recorded *ManagedProcess, next ManagedProcess, confirmed bool) error {
+	arming := next.Autostart && (recorded == nil || !recorded.Autostart)
+	if !arming || !d.state.Spec.Persist || confirmed {
+		return nil
+	}
+	name := d.state.Spec.Name
+	return fmt.Errorf("arming autostart for process %q would make it run on every boot of the persistent environment %q, unattended — ask the human to approve that, then repeat this with confirm_autostart (CLI: --confirm-autostart). Without autostart the process still runs now; it just will not come back by itself",
+		next.Name, name)
+}
+
+// restartProcess takes a process down and brings it straight back up with
+// whatever it is recorded with now.
+//
+// This is the apply step for a change to the code inside the box: a file
+// written into /app, a command edited by editProcess, a dependency installed —
+// none of it reaches a server that is already running, because the server is
+// still the process that started before the change. Stop-then-start did this
+// already, in two round trips, with a window where `list` showed the process
+// deliberately stopped and an autostart replay would have skipped it on the
+// next boot. One op keeps the intent intact: a restarted process is running,
+// not stopped-then-started.
+func (d *daemon) restartProcess(conn net.Conn, enc *lockedEncoder, name string) {
+	if err := ValidateProcessName(name); err != nil {
+		enc.Encode(frame{Done: true, Exit: -1, Error: err.Error()})
+		return
+	}
+	session := d.state.Spec.Name
+	proc := d.process(name)
+	if proc == nil {
+		enc.Encode(frame{Done: true, Exit: -1, Error: fmt.Sprintf(
+			"no process named %q in session %q — `start_process` runs one for the first time", name, session)})
+		return
+	}
+	if d.isPaused() {
+		enc.Encode(frame{Done: true, Exit: -1, Error: fmt.Sprintf(
+			"session %q is paused — run `sandbox resume %s` first", session, session)})
+		return
+	}
+	execCtx, cancel := context.WithCancel(d.ctx)
+	defer cancel()
+	go func() {
+		io.Copy(io.Discard, conn)
+		cancel()
+	}()
+	if err := d.execs.acquire(execCtx, "(restart process "+name+")", nil); err != nil {
+		enc.Encode(frame{Done: true, Exit: -1, Error: err.Error()})
+		return
+	}
+	// Down, then up, under one hold on the queue: a command arriving in
+	// between would see the box with neither the old process nor the new one.
+	_, out, err := d.runGuestCommand(execCtx, stopScript(name))
+	if err != nil {
+		d.execs.release()
+		enc.Encode(frame{Done: true, Exit: -1, Error: fmt.Sprintf("stopping process %q to restart it: %v%s", name, err, tailBlock(out))})
+		return
+	}
+	restarted := *proc
+	restarted.Started = time.Now()
+	// A restart is the off switch being un-flipped: a process stopped on
+	// purpose and then restarted is running on purpose, and must come back on
+	// the next boot if that is what it was armed to do.
+	restarted.Stopped = false
+	restarted.StoppedAt = time.Time{}
+	code, out, err := d.runGuestCommand(execCtx, launchScript(restarted))
+	d.execs.release()
+	d.touch()
+	switch {
+	case err != nil:
+		enc.Encode(frame{Done: true, Exit: -1, Error: fmt.Sprintf("restarting process %q: %v", name, err)})
+		return
+	case code != 0:
+		// It went down and did not come back. The record still says it is
+		// stopped-on-purpose=false, which is honest: nobody asked for it to be
+		// off, it failed to start.
+		restarted.Started = time.Time{}
+		d.recordProcess(restarted)
+		_, logs, _ := d.runControl(d.ctx, logScript(name, 20))
+		enc.Encode(frame{Done: true, Exit: code, Error: fmt.Sprintf(
+			"process %q was stopped but did not come back (launch status %d); its log says:\n%s%s",
+			name, code, strings.TrimSpace(out), tailBlock(logs))})
+		return
+	}
+	d.recordProcess(restarted)
+	fmt.Printf("[session %s] process %q restarted: %s\n", session, name, summarise(restarted.Command))
+	if err := d.waitReady(execCtx, restarted); err != nil {
+		enc.Encode(frame{Done: true, Exit: -1, Error: err.Error()})
+		return
+	}
+	enc.Encode(frame{OK: true, Done: true, Processes: []ProcessStatus{{
+		ManagedProcess: restarted, State: ProcRunning,
+	}}})
+}
+
+// editProcess changes what a process IS without touching what is running.
+//
+// start_process already overrides a recorded command, but only by running it,
+// which is the wrong shape twice over: it cannot edit a process that is
+// currently up (it refuses, correctly — two copies of a server is not what
+// anyone meant), and it cannot describe a change that should take effect on
+// the next boot rather than now. An edit is the record; restart_process is the
+// apply. Splitting them is also what makes the reply able to say, plainly,
+// that the process still running is the old one.
+func (d *daemon) editProcess(enc *lockedEncoder, name, command string, autostart *bool, readyPort int, confirmAutostart bool) {
+	if err := ValidateProcessName(name); err != nil {
+		enc.Encode(frame{Done: true, Exit: -1, Error: err.Error()})
+		return
+	}
+	session := d.state.Spec.Name
+	recorded := d.process(name)
+	if recorded == nil {
+		enc.Encode(frame{Done: true, Exit: -1, Error: fmt.Sprintf(
+			"no process named %q in session %q — `start_process` runs one for the first time", name, session)})
+		return
+	}
+	if command == "" && autostart == nil && readyPort == 0 {
+		enc.Encode(frame{Done: true, Exit: -1, Error: fmt.Sprintf(
+			"nothing to change about process %q — pass a command, --ready-port, or --autostart", name)})
+		return
+	}
+	next := *recorded
+	if command != "" {
+		if strings.TrimSpace(command) == "" {
+			enc.Encode(frame{Done: true, Exit: -1, Error: "empty process command"})
+			return
+		}
+		next.Command = command
+	}
+	// A ready port of 0 means "not mentioned", as it does on a restart by
+	// name; -1 is how a caller asks for no readiness wait at all.
+	switch {
+	case readyPort < 0:
+		next.ReadyPort = 0
+	case readyPort > 0:
+		next.ReadyPort = readyPort
+	}
+	if autostart != nil {
+		next.Autostart = *autostart
+	}
+	if err := d.checkAutostart(recorded, next, confirmAutostart); err != nil {
+		enc.Encode(frame{Done: true, Exit: -1, Error: err.Error()})
+		return
+	}
+	d.recordProcess(next)
+	fmt.Printf("[session %s] process %q edited: %s (autostart %v, ready port %d)\n",
+		session, name, summarise(next.Command), next.Autostart, next.ReadyPort)
+
+	// What is running right now is still the old process. Reporting its live
+	// state — rather than assuming — is what tells the caller whether a
+	// restart is owed.
+	state := ProcStopped
+	if live, probed, err := d.probeProcesses([]string{name}); err == nil {
+		switch _, up := live[name]; {
+		case up:
+			state = ProcRunning
+		case next.Stopped:
+			state = ProcStopped
+		case !probed:
+			state = ProcUnknown
+		default:
+			state = ProcExited
+		}
+	}
+	enc.Encode(frame{OK: true, Done: true, Processes: []ProcessStatus{{
+		ManagedProcess: next, State: state,
 	}}})
 }
 

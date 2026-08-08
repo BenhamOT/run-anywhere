@@ -12,9 +12,13 @@ parts (daemon, lifecycle, policy) live there, protocol-agnostic.
 | --- | --- |
 | `preflight` | `Spec.Render()` + `Spec.Digest()` — no side effects |
 | `sandbox_start` | digest check (waived for zero-grant), `session.ResolveSecrets`, `session.Start` |
+| `preflight_update` | `Spec.RenderUpdate()` + `Spec.UpdateDigest()` for an existing box — no side effects |
+| `sandbox_update` | transition-digest check (never waived), `session.Update` — re-approve a box's policy and restart it under it |
 | `sandbox_exec` | `session.Exec` with a timeout and a 64 KB output tail |
 | `start_process` | `session.StartProcess` — a named long-running process (dev server, worker) |
 | `stop_process` | `session.StopProcess` — the off switch; the record survives |
+| `restart_process` | `session.RestartProcess` — take it down and back up, so changed code takes effect |
+| `edit_process` | `session.EditProcess` — change its command, ready port or autostart without touching what runs |
 | `list_processes` | `session.ListProcesses` — state probed from inside the guest |
 | `process_logs` | `session.ProcessLogs` — one process's own output |
 | `install_packages` | `session.Install` — the runtime's package manager, refused by the daemon unless the session was approved with registries |
@@ -45,8 +49,25 @@ arguments, and it needs no digest: it re-uses the spec the environment
 already recorded, so there is nothing new for a human to approve. The
 gate it does keep is on `sandbox_start` — a durable environment's disk is
 bound to the digest that created it, so starting the same name under a
-different policy is refused with an error naming `sandbox_resume` and
-`sandbox_destroy` rather than silently re-attaching.
+different policy is refused with an error naming `sandbox_resume`,
+`sandbox_update` and `sandbox_destroy` rather than silently re-attaching.
+
+`preflight_update` / `sandbox_update` are that refusal's legitimate door,
+and the pair works like `preflight` / `sandbox_start` with three
+differences. **Only the fields actually sent change** — JSON has the flag
+package's problem, where an absent field and a zero value decode alike, so
+presence is read from the raw object (`plannedUpdate`); an edit that reset
+unmentioned grants would revoke by omission, which is the one change an
+approval screen cannot show. **The digest covers the transition**, not the
+destination policy: `UpdateDigest` folds in the session name and the
+policy being moved from, so an approval cannot be replayed against another
+box or against one that has since moved. And **approval is never waived** —
+not for an update that only takes reach away, and not for a zero-grant
+session, because the box being restarted carries everything written under
+the old policy into the new one. The tool description says what the summary
+spells out: a persistent environment keeps its disk and its processes
+(autostart ones come back under the new policy), while a session with no
+disk is rebuilt with its `/app` files intact.
 
 Dependencies follow the same contract: the `packages` field of
 `preflight`/`sandbox_start` is how a model proposes packages — they
@@ -84,6 +105,22 @@ boot of a persistent environment. It decodes into a `*bool` rather than a
 recorded process by name sends no `autostart`, and that must keep the
 setting a human approved rather than silently clearing it. `false` clears
 it on purpose.
+
+Arming `autostart` on a **persistent** environment additionally requires
+`confirm_autostart`, and the daemon is what enforces it — not this server —
+so no client can be the weak one. It stands for a human's yes, and its
+description says never to set it on the model's own initiative. Nothing
+else about a process needs it: not disarming, and not any process on a
+session that keeps no disk, which has no next boot to replay onto.
+
+`edit_process` and `restart_process` are the two halves of changing what a
+box is running. An edit is the record — and it is the only way to change a
+process that is currently up, since `start_process` refuses that (two
+copies of a server is not what anyone meant); the reply says whether
+something is still running the old command. A restart is the apply step,
+and the answer to the failure agents hit constantly: a file written with
+`sandbox_write_file`, or a package added with `install_packages`, is
+invisible to a server that started before it.
 
 ## execute_code
 

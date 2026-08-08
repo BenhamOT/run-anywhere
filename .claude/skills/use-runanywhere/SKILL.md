@@ -78,9 +78,38 @@ is not zero-grant and goes through approval below.
 Never answer an approval prompt yourself, never pipe `y`, and never invent
 a digest. If the human declines, stop.
 
-The policy is fixed at approval time. More network, packages in a
-no-registries session, new secrets or capabilities later — each is a new
-preflight and a new human approval. Nothing an exec does can widen it.
+The policy is fixed for the life of a boot, and nothing an exec does can
+widen it. When the work turns out to need something the policy does not
+allow — another host, a package in a no-registries session, a secret, a
+forwarded port — do **not** start a second session or give up: change this
+one's policy and have the human approve the change.
+
+## Changing an existing box's policy
+
+    runanywhere sandbox update work --allow api.github.com --dry-run
+    # show the summary, get a yes, then run the printed command
+
+`--dry-run` changes nothing and prints the diff, the resulting policy, the
+approval digest and a ready-to-run command. Over MCP: `preflight_update`
+then `sandbox_update`.
+
+Three things to know, and to tell the human:
+
+- **Only what you pass changes.** Everything you leave out stays as the box
+  has it, so send just what moves. A repeatable flag replaces the list it
+  names (`--pkg=` empty means none); `--repo` moves the mounted directory.
+- **It restarts the box.** A policy only takes effect on a fresh sandbox. A
+  `--persist` environment keeps its disk and its processes across the
+  restart — autostart ones come back automatically, now under the new
+  policy — and a session with no disk is rebuilt, its runtime and packages
+  installed again, with the files at `/app` kept.
+- **Approval is never skipped here**, not even for a change that only takes
+  access away and not for a zero-grant session, because the box carries
+  everything written under the old policy into the new one. The summary
+  says so; show it verbatim like any other.
+
+Dropping `--persist` is refused — that would delete a disk, and only
+`sandbox destroy` may.
 
 ## Working in a session
 
@@ -124,9 +153,27 @@ The one flag to ask a human about first is `--autostart`
 (`autostart: true`), which runs that command again on **every boot** of a
 `--persist` environment, unattended.
 
+Switching `--autostart` **on** for a `--persist` environment needs
+`--confirm-autostart` (`confirm_autostart: true`) as well — ask the human
+first, then pass it. Switching it off needs nothing, and neither does
+autostart on a session that keeps no disk.
+
 Restarting a process by name (no command) keeps what it was recorded with
 — command, ready port and autostart. Leave `autostart` out when you
 restart one: sending `false` switches off a setting the human agreed to.
+
+### Changing what a process runs
+
+    runanywhere sandbox process edit work web -- npm run dev -- --port 9000
+    runanywhere sandbox process restart work web
+
+`edit` changes the record — command, `--ready-port`, `--autostart` — and
+leaves the running process alone (it is also the only way to change a
+process that is currently up; `start` refuses that). `restart` is what
+applies it, and it is also how a running server picks up **changed code**:
+a file you wrote to `/app`, or a package you just installed, is invisible
+to a process that started before it. Over MCP: `edit_process`,
+`restart_process`. Neither grants anything.
 
 ## Lifecycle
 

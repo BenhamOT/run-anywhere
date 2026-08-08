@@ -27,6 +27,14 @@ type StartOptions struct {
 	// on a machine downloads the guest base image, so the default is
 	// generous (15 minutes).
 	Timeout time.Duration
+	// Update marks this start as the second half of `sandbox update`: the
+	// box already exists, its policy has just been re-approved, and it is
+	// being brought back under the new one. It changes what claim does with
+	// the state that is already there — carry it over and re-bind it, rather
+	// than treat it as a stale claim to reap or a disk to refuse. Only
+	// session.Update sets it, and only after the transition digest checked
+	// out.
+	Update bool
 }
 
 // Start claims the session name, spawns the detached daemon process that
@@ -44,14 +52,18 @@ func Start(ctx context.Context, opts StartOptions) (*State, error) {
 		opts.Timeout = 15 * time.Minute
 	}
 
-	if _, err := claim(opts.Root, spec); err != nil {
+	if _, err := claim(opts.Root, spec, opts.Update); err != nil {
 		return nil, err
 	}
 	// Only wreckage gets cleaned up on a failure path: a persistent
 	// environment's dir holds its disk, and losing that to a boot timeout
-	// would be the one unrecoverable mistake here.
+	// would be the one unrecoverable mistake here. An update's dir is not
+	// wreckage either, whatever kind of session it is — it holds the /app
+	// workspace and the process records of a box that already existed, and an
+	// interrupted policy edit must not be the thing that deletes them. It is
+	// left recorded as failed, which `update` can retry and `stop` can clear.
 	discard := func() {
-		if !spec.Persist {
+		if !spec.Persist && !opts.Update {
 			Remove(opts.Root, spec.Name)
 		}
 	}
@@ -137,12 +149,27 @@ func Start(ctx context.Context, opts StartOptions) (*State, error) {
 // stale dir we can reap. A persistent environment is neither — its dir IS
 // the environment, so a start re-attaches to it instead, and only if the
 // policy still digests the same.
-func claim(root string, spec Spec) (*State, error) {
-	resuming := false
+//
+// updating inverts that last rule on purpose, and is the only thing that
+// may: `sandbox update` exists to move an existing box onto a newly approved
+// policy, so it re-binds the disk instead of refusing it. See update.go for
+// why that is safe only alongside an approval screen that says what is being
+// carried forward.
+func claim(root string, spec Spec, updating bool) (*State, error) {
+	carry := false
 	prev, loadErr := LoadState(root, spec.Name)
 	switch {
 	case loadErr == nil && prev.Alive(root):
 		return nil, fmt.Errorf("session %q is already running (pid %d) — pick another name or `sandbox stop %s` first", spec.Name, prev.PID, spec.Name)
+	case updating:
+		if loadErr != nil {
+			return nil, fmt.Errorf("session %q has no readable state to update", spec.Name)
+		}
+		// The approved transition. Everything durable about the box is kept
+		// (below) and its disk is re-bound to the policy just approved —
+		// which is exactly the move the persistent case below refuses when
+		// nobody approved it.
+		carry = true
 	case loadErr == nil && prev.Spec.Persist:
 		// The disk is bound to the policy that created it. Re-attaching it
 		// under a different one would hand state written under an approved
@@ -150,10 +177,10 @@ func claim(root string, spec Spec) (*State, error) {
 		// answer is a refusal an agent can act on, not a re-approval prompt
 		// asking a human to reason about where the state came from.
 		if prev.Digest == "" || prev.Digest != spec.Digest() {
-			return nil, fmt.Errorf("environment %q already exists and its disk is bound to a different policy (approved %s, this start is %s) — resume it with `sandbox resume %s`, start this policy under another name, or discard the environment with `sandbox destroy %s`",
-				spec.Name, shortDigest(prev.Digest), shortDigest(spec.Digest()), spec.Name, spec.Name)
+			return nil, fmt.Errorf("environment %q already exists and its disk is bound to a different policy (approved %s, this start is %s) — resume it with `sandbox resume %s`, re-approve the change with `sandbox update %s`, start this policy under another name, or discard the environment with `sandbox destroy %s`",
+				spec.Name, shortDigest(prev.Digest), shortDigest(spec.Digest()), spec.Name, spec.Name, spec.Name)
 		}
-		resuming = true
+		carry = true
 	case loadErr == nil:
 		if err := Remove(root, spec.Name); err != nil {
 			return nil, err
@@ -172,7 +199,7 @@ func claim(root string, spec Spec) (*State, error) {
 	now := time.Now()
 	st := &State{Spec: spec, Created: now, Booted: now, Status: StatusStarting}
 	switch {
-	case resuming:
+	case carry:
 		// Carry over what the environment already is. Only the spec is
 		// refreshed, because the knobs the digest deliberately excludes —
 		// idle, max-age — may legitimately differ between runs.
@@ -184,6 +211,23 @@ func claim(root string, spec Spec) (*State, error) {
 		// dropping them here is how a resumed box comes back with nothing
 		// running in it and no record that anything ever was.
 		st.Processes = prev.Processes
+		if updating {
+			st.Updated = now
+			// The re-bind. State.Digest is what every later boot is checked
+			// against, so writing the new policy's digest here is what makes
+			// the approved policy — and only it — able to re-attach this disk
+			// from now on. A spec that dropped Persist never reaches this
+			// (checkUpdatable refuses it), so a durable disk cannot lose its
+			// binding by being updated into an ephemeral session.
+			if spec.Persist {
+				st.Digest = spec.Digest()
+			}
+			// A box that keeps no disk is rebuilt by this boot, so what an
+			// earlier one installed is not there to be skipped.
+			if !spec.Persist {
+				st.Provisioned = nil
+			}
+		}
 	case spec.Persist:
 		st.Digest = spec.Digest()
 	}

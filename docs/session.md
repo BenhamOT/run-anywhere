@@ -292,6 +292,85 @@ guest disk lives in `<root>/<name>/vm` and outlives every stop.
   narrow one; `Persist` is in the digest payload, so even dropping
   persistence is a mismatch rather than a silent delete.
 
+## Editing a box that exists (`update.go`)
+
+A policy is fixed for the life of a **boot**, not for the life of an
+environment. `Update` is the difference: it moves an existing box onto a
+newly approved policy and restarts it under that policy.
+
+- **Why it restarts, and why that is not an implementation detail.** Both
+  backends latch the run-phase egress allowlist on the first run-phase
+  command and never lift it; secrets are injected as env at `Create`, and
+  the mount is chosen there too. A policy change and a fresh instance are
+  therefore the same event. There is deliberately no "apply the parts we
+  can, live" path — a policy half in force is a policy nobody approved.
+- **The approval token is a digest of the transition, not of the
+  destination.** `Spec.UpdateDigest(prev)` folds in the session name and
+  the previous policy's digest, so an approval to move *this* box *from
+  here* cannot be replayed against another box, or against the same box
+  after something else has already moved it. `State.Digest` still records
+  the plain policy digest, because that is what binds the disk on every
+  later boot.
+- **Re-binding the disk is the whole point, and the one thing `claim`
+  otherwise refuses.** `claim(root, spec, updating=true)` carries the box's
+  durable bookkeeping over — `Created`, `Workspace`, `Provisioned`,
+  `Processes` — and writes the new policy's digest as the binding. That is
+  exactly the move the persistent branch refuses when nobody approved it,
+  which is why the only caller is `Update`, and only after the transition
+  digest checked out.
+- **What a human is shown.** `Spec.RenderUpdate(prev, procs)` leads with the
+  diff (`DiffSpecs`, and `Widens` for whether any change adds reach),
+  because handed only the resulting policy nobody spots one new host in a
+  list of nine. Then the part they cannot see at all: the disk carries
+  everything written under the old policy into the new one, a dropped
+  package stays installed on an existing disk, and autostarted processes
+  will run under the new policy on the restart the update performs.
+- **An update always needs approval**, including one that only takes reach
+  away: the box it restarts is carrying old state into the new policy.
+  There is no zero-grant fast path here.
+- **Dropping `Persist` is refused** (`CheckUpdatable`). It would delete a
+  disk on the next stop, and `destroy` is the only thing allowed to do that.
+  The check is exported and called by every surface *before* it renders an
+  approval summary, not merely before it applies one: a refusal found at
+  apply time has already spent a human's attention on a screen describing
+  something that cannot happen — and here, on a "disk is KEPT" line that this
+  very edit would falsify. `Update` checks again anyway.
+- **An ephemeral session survives its own update.** The stop half uses
+  `stopKeeping` (the `keep` flag on the stop op), so the session dir — the
+  `/app` workspace and the process records — is left in place for the boot
+  that follows. An ordinary stop still deletes it. The box itself is rebuilt:
+  `Provisioned` is cleared, since there is no disk for an earlier boot's
+  installs to be on.
+- The launcher appends the digests it moved between to the session log,
+  which for a persistent environment is a durable answer to "when did this
+  box's policy change, and to what?". `State.Updated` is the same fact in
+  `state.json`.
+
+### Editing what runs inside it
+
+Three ops, none of them a grant:
+
+- **`EditProcess`** changes what a process *is* — command, `ReadyPort`,
+  `Autostart` — and touches nothing that is running. `StartProcess` could
+  already override a recorded command, but only by running it, so it cannot
+  edit a process that is currently up (it refuses, correctly) and cannot
+  describe a change meant to take effect on the next boot. The reply carries
+  the live state, which is how a caller learns a restart is owed.
+- **`RestartProcess`** is the apply step, and the answer to "the code
+  changed but the server is still the old one": a file written into `/app`,
+  a mid-session install, an edited command. One op rather than stop + start,
+  because it keeps the intent intact — a restarted process is *running*, not
+  stopped-then-started, so `Stopped` is cleared and an autostart replay still
+  brings it back.
+- **Arming `Autostart` on a persistent environment needs
+  `ConfirmAutostart`** (`daemon.checkAutostart`). That is the one process
+  decision a human has to be asked about — agent-authored code running
+  unattended on every boot, and already a line on that environment's
+  approval screen. Disarming needs nothing, and neither does anything on a
+  session that keeps no disk: there is no next boot to replay onto. The check
+  is in the daemon rather than in each surface, for the same reason the MCP
+  server checks the approval digest server-side.
+
 ## Invariants
 
 - An `exec` can never widen the policy: every exec runs in `PhaseRun`
@@ -317,7 +396,14 @@ guest disk lives in `<root>/<name>/vm` and outlives every stop.
 - Durable guest state is bound to the digest that created it. A
   persistent environment records its approved digest and only that policy
   can re-attach; anything else is refused rather than re-approved, so
-  state never crosses from one approval to another.
+  state never crosses from one approval to another. `Update` is the single
+  exception and is built as one: it re-binds the disk only after a human
+  approved that specific transition, and it writes the new digest so every
+  later boot is checked against the policy that was actually approved.
+- A managed process is not a grant, and the one setting that comes close —
+  autostart on a persistent environment — is gated in the daemon, not in
+  the surfaces. Adding a per-process setting a human should be asked about
+  means adding it there, or one client will be weaker than another.
 - Secret **values** exist only in memory and in the daemon's process
   environment at spawn (`RUNANYWHERE_SECRET_<NAME>`, consumed and unset
   immediately) — never in `state.json`, argv, or the log. Only names are

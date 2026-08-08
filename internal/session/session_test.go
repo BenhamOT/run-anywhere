@@ -376,9 +376,19 @@ func startTestDaemon(t *testing.T, spec Spec) (root string, backend *sandboxtest
 // the backend to behave like a guest (a process that stays up) installs it.
 func startTestDaemonIn(t *testing.T, root string, spec Spec, configure ...func(*sandboxtest.Backend)) *sandboxtest.Backend {
 	t.Helper()
-	if _, err := claim(root, spec); err != nil {
+	if _, err := claim(root, spec, false); err != nil {
 		t.Fatal(err)
 	}
+	return runTestDaemon(t, root, spec, configure...)
+}
+
+// runTestDaemon boots the daemon over state that has already been claimed.
+// The claim is separate because an update claims differently (see
+// update_test.go): it carries the box's durable bookkeeping over instead of
+// reaping it, and a test that re-claimed the ordinary way would wipe the very
+// thing it is checking survived.
+func runTestDaemon(t *testing.T, root string, spec Spec, configure ...func(*sandboxtest.Backend)) *sandboxtest.Backend {
+	t.Helper()
 	// The daemon logs execs via fmt.Printf; create the log file so Logs
 	// has something to read even though output goes to the test's stdout.
 	os.WriteFile(LogPath(root, spec.Name), []byte("boot\n"), 0o600)
@@ -930,7 +940,7 @@ func TestPersistentEnvironmentIsBoundToItsDigest(t *testing.T) {
 	// approved one, so this must be refused rather than re-attached.
 	widened := spec
 	widened.AllowHosts = []string{"evil.example"}
-	_, err := claim(root, widened)
+	_, err := claim(root, widened, false)
 	if err == nil {
 		t.Fatal("a changed policy was allowed to re-attach to an existing environment")
 	}
@@ -944,7 +954,7 @@ func TestPersistentEnvironmentIsBoundToItsDigest(t *testing.T) {
 	// delete the environment.
 	ephemeral := spec
 	ephemeral.Persist = false
-	if _, err := claim(root, ephemeral); err == nil {
+	if _, err := claim(root, ephemeral, false); err == nil {
 		t.Error("a non-persistent spec took over a persistent environment's name")
 	}
 	if _, err := os.Stat(filepath.Join(VMDir(root, "box"), "fake-disk")); err != nil {
@@ -952,7 +962,7 @@ func TestPersistentEnvironmentIsBoundToItsDigest(t *testing.T) {
 	}
 
 	// The original policy still resumes, and keeps what the disk knows.
-	st, err := claim(root, spec)
+	st, err := claim(root, spec, false)
 	if err != nil {
 		t.Fatalf("the approved policy could not resume its own environment: %v", err)
 	}
@@ -1129,7 +1139,7 @@ func TestAliveIgnoresAReusedPID(t *testing.T) {
 		t.Errorf("recovering a restarted environment destroyed its disk: %v", err)
 	}
 	// Which means resume can now bring it back.
-	if _, err := claim(root, spec); err != nil {
+	if _, err := claim(root, spec, false); err != nil {
 		t.Errorf("environment could not be resumed after the restart: %v", err)
 	}
 }

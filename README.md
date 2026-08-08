@@ -142,6 +142,12 @@ runanywhere sandbox exec work -- sh -c 'cd /app && pytest -q | tail -5'
 # Anything meant to keep running is a process, not an exec
 runanywhere sandbox process start work web --ready-port 8000 -- npm run dev
 runanywhere sandbox process logs work web
+runanywhere sandbox process restart work web   # pick up code you just changed
+
+# Needs one more host than it was approved for? Change the policy and have
+# the human approve the change — only what you pass moves, and it restarts
+# the box under the new policy (a --persist one keeps its disk).
+runanywhere sandbox update work --allow api.github.com --dry-run
 
 # Lifecycle: list reports status and why anything stopped
 runanywhere sandbox list

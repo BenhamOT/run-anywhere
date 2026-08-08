@@ -147,27 +147,63 @@ func stream(ctx context.Context, root, name string, req request, stdout, stderr 
 	}
 }
 
+// ProcessOptions is what a caller can say about a managed process, for the
+// two ops that write its record: StartProcess and EditProcess.
+type ProcessOptions struct {
+	// Command is the shell command line to run. Empty means "keep what the
+	// session already recorded", which is what makes start-by-name an on/off
+	// switch rather than a re-typing exercise, and what lets an edit change
+	// only the autostart flag.
+	Command string
+	// Autostart marks the process to run again on every boot of the
+	// environment. It is a pointer because a caller can decline to have an
+	// opinion: nil keeps whatever the process was recorded with, so restarting
+	// one by name does not silently switch off a setting the human was asked
+	// about. Pass a false to turn it off on purpose.
+	Autostart *bool
+	// ReadyPort is a guest port to wait for before reporting that the process
+	// started — so "start the server, then curl it" does not race the bind. 0
+	// means "not mentioned" (keep what was recorded); negative clears it.
+	ReadyPort int
+	// ConfirmAutostart asserts that a human approved this process running
+	// unattended on every boot. The daemon requires it only to ARM autostart
+	// on a persistent environment; see daemon.checkAutostart.
+	ConfirmAutostart bool
+}
+
 // StartProcess launches a named, supervised process inside the session and
-// records it. command may be empty for a process the session already knows,
-// which is what makes stop/start an on/off switch rather than a re-typing
-// exercise. readyPort (0 = none) is a guest port to wait for before reporting
-// that it started — so "start the server, then curl it" does not race the
-// bind.
-//
-// autostart marks it to run again on every boot of the environment, and is a
-// pointer because a caller can decline to have an opinion: nil keeps whatever
-// the process was recorded with, so restarting one by name does not silently
-// switch off a setting the human was asked about. Pass a false to turn it off
-// on purpose.
+// records it.
 //
 // The process runs under the session's approved policy, like any exec — it
 // grants nothing new — but unlike an exec it has a name, a log of its own, a
 // status, and a stop.
-func StartProcess(ctx context.Context, root, name, process, command string, autostart *bool, readyPort int) ([]ProcessStatus, error) {
+func StartProcess(ctx context.Context, root, name, process string, opts ProcessOptions) ([]ProcessStatus, error) {
 	return processOp(ctx, root, name, request{
-		Op: "start_process", Process: process, Shell: command,
-		Autostart: autostart, ReadyPort: readyPort,
+		Op: "start_process", Process: process, Shell: opts.Command,
+		Autostart: opts.Autostart, ReadyPort: opts.ReadyPort,
+		ConfirmAutostart: opts.ConfirmAutostart,
 	}, 3*time.Minute)
+}
+
+// EditProcess changes what a process is recorded as — its command line, its
+// readiness port, its autostart setting — without starting or stopping
+// anything. Whatever is running keeps running, unchanged, until
+// RestartProcess: the returned status says which, so a caller knows whether a
+// restart is owed.
+func EditProcess(ctx context.Context, root, name, process string, opts ProcessOptions) ([]ProcessStatus, error) {
+	return processOp(ctx, root, name, request{
+		Op: "edit_process", Process: process, Shell: opts.Command,
+		Autostart: opts.Autostart, ReadyPort: opts.ReadyPort,
+		ConfirmAutostart: opts.ConfirmAutostart,
+	}, time.Minute)
+}
+
+// RestartProcess stops a managed process and starts it again with whatever it
+// is recorded with now — the apply step for a change to the code it runs
+// (files written into /app, an edited command, a freshly installed
+// dependency), none of which reaches a server that is already up.
+func RestartProcess(ctx context.Context, root, name, process string) ([]ProcessStatus, error) {
+	return processOp(ctx, root, name, request{Op: "restart_process", Process: process}, 4*time.Minute)
 }
 
 // StopProcess takes a managed process down and records that it was
@@ -296,6 +332,20 @@ func ListFiles(root, name, path string) ([]FileEntry, error) {
 // daemon records it as stopped and leaves its disk for `Resume`. Stale
 // sessions — dead daemon, leftover dir — are cleaned up directly.
 func Stop(ctx context.Context, root, name string) error {
+	return stopSession(ctx, root, name, false)
+}
+
+// stopKeeping shuts the guest down but leaves the session dir behind — the
+// workspace, the recorded processes, and a persistent environment's disk —
+// because the caller is about to boot from it again under a newly approved
+// policy. Only Update uses it: for a persistent environment an ordinary stop
+// already keeps all this, and for an ephemeral one keep is the difference
+// between an edit and a deletion.
+func stopKeeping(ctx context.Context, root, name string) error {
+	return stopSession(ctx, root, name, true)
+}
+
+func stopSession(ctx context.Context, root, name string, keep bool) error {
 	st, err := LoadState(root, name)
 	if errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("no session named %q", name)
@@ -313,7 +363,7 @@ func Stop(ctx context.Context, root, name string) error {
 				name, st.PID, SocketPath(root, name), st.PID)
 		}
 		conn.SetDeadline(time.Now().Add(10 * time.Second))
-		json.NewEncoder(conn).Encode(request{Op: "stop"})
+		json.NewEncoder(conn).Encode(request{Op: "stop", Keep: keep})
 		var f frame
 		json.NewDecoder(conn).Decode(&f)
 		conn.Close()
@@ -340,13 +390,18 @@ func Stop(ctx context.Context, root, name string) error {
 
 	// Dead daemon and no durable state: just clean up the claim. A
 	// persistent environment's dir is the environment — leave it for
-	// Resume, and let Destroy be the only thing that deletes it.
-	if err == nil && st.Spec.Persist {
+	// Resume, and let Destroy be the only thing that deletes it. An update
+	// keeps the dir for the same reason on either kind of session: it is
+	// about to boot from it.
+	if err == nil && (st.Spec.Persist || keep) {
 		if st.Status != StatusStopped {
 			st.Status = StatusStopped
 			st.PID = 0
 			st.Forwards = nil
 			st.Stopped = time.Now()
+			if keep {
+				st.StopReason = StopForUpdate
+			}
 			return SaveState(root, st)
 		}
 		return nil

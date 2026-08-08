@@ -67,6 +67,121 @@ func (a *specArgs) spec(ctx context.Context) (session.Spec, error) {
 	return spec, spec.Validate()
 }
 
+// plannedUpdate resolves an update's arguments against the box they apply to:
+// the policy it has now, the policy those arguments produce, and the processes
+// it is carrying. Both update tools go through it, so the summary a human
+// approves and the update that runs are computed the same way.
+//
+// Only the fields actually SENT change. That is the same rule the CLI's
+// specFlagSet.apply follows and for the same reason — an edit that reset every
+// field the caller did not restate would revoke grants by omission, which is
+// the one kind of change an approval screen cannot show. JSON has the flag
+// package's problem in a different costume: an absent field and a zero value
+// unmarshal alike, so presence is read from the raw object rather than from
+// the decoded struct.
+func plannedUpdate(ctx context.Context, args json.RawMessage) (prev, next session.Spec, procs []session.ManagedProcess, err error) {
+	var present map[string]json.RawMessage
+	if err = json.Unmarshal(args, &present); err != nil {
+		return prev, next, nil, err
+	}
+	var a specArgs
+	if err = json.Unmarshal(args, &a); err != nil {
+		return prev, next, nil, err
+	}
+	if a.Name == "" {
+		return prev, next, nil, fmt.Errorf("name is required: it selects the existing session to update (there is no default here, unlike sandbox_start)")
+	}
+	r, err := session.DefaultRoot()
+	if err != nil {
+		return prev, next, nil, err
+	}
+	st, err := session.LoadState(r, a.Name)
+	if os.IsNotExist(err) {
+		return prev, next, nil, fmt.Errorf("no session named %q — sandbox_list shows what exists, and preflight/sandbox_start create a new one", a.Name)
+	}
+	if err != nil {
+		return prev, next, nil, err
+	}
+	sent := func(field string) bool { _, ok := present[field]; return ok }
+
+	prev = st.Spec
+	next = prev
+	if sent("repo_dir") {
+		if a.RepoDir == "" {
+			next.RepoDir = ""
+		} else {
+			resolved, resolveErr := resolveRepo(ctx, a.RepoDir)
+			if resolveErr != nil {
+				return prev, next, nil, resolveErr
+			}
+			next.RepoDir = resolved
+		}
+	}
+	if sent("runtime") {
+		next.Runtime = a.Runtime
+	}
+	// An empty list arrives as [] and must land as nil: the digest is JSON, and
+	// a policy with no packages has to digest the same however it came to have
+	// none.
+	if sent("packages") {
+		next.Packages = orNil(a.Packages)
+	}
+	if sent("allow_hosts") {
+		next.AllowHosts = orNil(a.AllowHosts)
+	}
+	if sent("allow_registries") {
+		next.AllowRegistries = a.AllowRegistries
+	}
+	if sent("capabilities") {
+		next.Capabilities = orNil(a.Capabilities)
+	}
+	if sent("persist") {
+		next.Persist = a.Persist
+	}
+	if sent("forward_ports") {
+		if len(a.ForwardPorts) == 0 {
+			next.ForwardPorts = nil
+		} else {
+			next.ForwardPorts = a.ForwardPorts
+		}
+	}
+	if sent("secrets") {
+		next.SecretNames = orNil(a.Secrets)
+	}
+	if sent("set_env") {
+		if len(a.SetEnv) == 0 {
+			next.SetEnv = nil
+		} else {
+			next.SetEnv = a.SetEnv
+		}
+	}
+	if sent("idle_seconds") {
+		next.IdleSeconds = a.IdleSeconds
+	}
+	if sent("max_age_seconds") {
+		next.MaxAgeSeconds = a.MaxAgeSeconds
+	}
+	if err = next.Validate(); err != nil {
+		return prev, next, nil, err
+	}
+	// Refuse an impossible edit here rather than at apply time, so a model
+	// never puts a summary in front of a human for a change that cannot
+	// happen — and never one whose "disk is kept" line the change contradicts.
+	if err = session.CheckUpdatable(st, next); err != nil {
+		return prev, next, nil, err
+	}
+	return prev, next, st.Processes, nil
+}
+
+// orNil collapses an empty slice to nil, so a field sent as [] digests the
+// same as a field never used.
+func orNil(v []string) []string {
+	if len(v) == 0 {
+		return nil
+	}
+	return v
+}
+
 // resolveRepo turns the repo_dir argument into a local dir: a directory
 // path is used in place; an explicit github.com reference is fetched
 // (tarball, no git) into the local source cache. The resolved dir is
@@ -175,6 +290,45 @@ func nameProp() map[string]any {
 	}
 }
 
+// processArgs is the input the two tools that write a managed process's record
+// share — start_process and edit_process. Keeping it in one place is what stops
+// the two drifting into meaning different things by the same field name.
+type processArgs struct {
+	Name      string `json:"name"`
+	Process   string `json:"process"`
+	Command   string `json:"command"`
+	ReadyPort int    `json:"ready_port"`
+	// A pointer so an absent field stays absent: a model restarting a crashed
+	// process by name sends no autostart, and that must not read as "turn it
+	// off".
+	Autostart        *bool `json:"autostart"`
+	ConfirmAutostart bool  `json:"confirm_autostart"`
+}
+
+func (a *processArgs) options() session.ProcessOptions {
+	return session.ProcessOptions{
+		Command:          a.Command,
+		Autostart:        a.Autostart,
+		ReadyPort:        a.ReadyPort,
+		ConfirmAutostart: a.ConfirmAutostart,
+	}
+}
+
+var autostartProp = map[string]any{
+	"type": "boolean",
+	"description": "Start this process again on every boot of a persist=true environment, so sandbox_resume brings the work back and not just the box. " +
+		"Ask the human before setting it: it means this command runs unattended every time the environment comes up, and on a persistent " +
+		"environment the server requires confirm_autostart alongside it. " +
+		"Omit it when restarting a process this session already recorded and its existing setting is kept; pass false to switch it off.",
+}
+
+var confirmAutostartProp = map[string]any{
+	"type": "boolean",
+	"description": "Set this only after the human has explicitly agreed that this process may run unattended on every boot of this persistent " +
+		"environment. It is required to switch autostart ON there, and needed for nothing else — not to switch it off, not on a session " +
+		"that keeps no disk. Never set it on your own initiative: it stands for a human's yes.",
+}
+
 // sessionTools wires the session surface — approval, lifecycle, exec,
 // file transfer — to the real session implementation.
 func sessionTools() []tool {
@@ -252,6 +406,82 @@ func sessionTools() []tool {
 				}
 				out, _ := json.MarshalIndent(st, "", "  ")
 				return fmt.Sprintf("Session %q is ready.\n%s\n\nUse sandbox_exec to run commands; sandbox_stop when done.", spec.Name, out), nil
+			},
+		},
+		{
+			name: "preflight_update",
+			description: "Compute what changing an EXISTING session's policy would mean, WITHOUT changing anything. " +
+				"Use this when a box needs something its approved policy does not allow — another host, a package, a secret, " +
+				"a forwarded port — instead of starting a second session or giving up. Returns the diff, the resulting policy, " +
+				"and a transition digest. You MUST show the summary to the human verbatim and get explicit approval before " +
+				"calling sandbox_update with that digest. Only the fields you send change; everything you leave out stays as " +
+				"the box has it, so send just what moves. Note what the summary spells out: the box keeps everything already " +
+				"written under its current policy, and gets the new policy's reach the moment it restarts. Every update needs " +
+				"approval — including one that only takes reach away, and including one on a zero-grant session.",
+			schema: schema([]string{"name"}, merge(specProperties, nil)),
+			call: func(ctx context.Context, args json.RawMessage) (string, error) {
+				prev, next, procs, err := plannedUpdate(ctx, args)
+				if err != nil {
+					return "", err
+				}
+				changes := session.DiffSpecs(prev, next)
+				if len(changes) == 0 {
+					return fmt.Sprintf("Session %q already has this policy — nothing to update, and nothing to ask the human about.", next.Name), nil
+				}
+				return fmt.Sprintf("%s\nApproval digest: %s\n\nShow the summary above to the human unedited. Once they explicitly approve, call sandbox_update with the same arguments plus approved=%q.",
+					next.RenderUpdate(prev, procs), next.UpdateDigest(prev), next.UpdateDigest(prev)), nil
+			},
+		},
+		{
+			name: "sandbox_update",
+			description: "Apply a policy change to an existing session and restart it under the new policy. Requires the " +
+				"transition digest from preflight_update, after the human approved that summary; it refuses if either the new " +
+				"policy or the box's current one has moved since. Only the fields you send change. " +
+				"This RESTARTS the box — a policy takes effect only on a fresh sandbox, since the egress lockdown cannot be " +
+				"re-applied to a running one. A persistent environment keeps its disk and its recorded processes across the " +
+				"restart (autostart ones come back automatically, under the new policy); a session with no disk is rebuilt, so " +
+				"its runtime and packages are installed again, though the files at /app are kept. Takes about as long as a boot.",
+			schema: schema([]string{"name", "approved"}, merge(specProperties, map[string]any{
+				"approved": map[string]any{"type": "string", "description": "Transition digest from preflight_update that the human approved."},
+			})),
+			call: func(ctx context.Context, args json.RawMessage) (string, error) {
+				var approvedArg struct {
+					Approved string `json:"approved"`
+				}
+				if err := json.Unmarshal(args, &approvedArg); err != nil {
+					return "", err
+				}
+				prev, next, _, err := plannedUpdate(ctx, args)
+				if err != nil {
+					return "", err
+				}
+				if len(session.DiffSpecs(prev, next)) == 0 {
+					return fmt.Sprintf("Session %q already has this policy — nothing was changed and nothing was restarted.", next.Name), nil
+				}
+				digest := next.UpdateDigest(prev)
+				if approvedArg.Approved == "" {
+					return "", fmt.Errorf("changing an existing box's policy needs human approval: call preflight_update, show the summary to the human, and pass the digest as approved")
+				}
+				if approvedArg.Approved != digest {
+					return "", fmt.Errorf("approved digest does not match this update (got %s, this update is %s) — either the new policy or the session's current one changed since it was shown; call preflight_update again and have the human approve the current summary", approvedArg.Approved, digest)
+				}
+				secretValues, err := session.ResolveSecrets(secrets.NewStore(), next.AppID(), next.EffectiveSecretNames())
+				if err != nil {
+					return "", err
+				}
+				r, err := root()
+				if err != nil {
+					return "", err
+				}
+				var progress bytes.Buffer
+				st, err := session.Update(ctx, session.UpdateOptions{
+					Root: r, Spec: next, SecretValues: secretValues, Progress: &progress,
+				})
+				if err != nil {
+					return "", err
+				}
+				out, _ := json.MarshalIndent(st, "", "  ")
+				return fmt.Sprintf("Session %q is running under the updated policy.\n%s", next.Name, out), nil
 			},
 		},
 		{
@@ -360,23 +590,41 @@ func sessionTools() []tool {
 					"type":        "integer",
 					"description": "Guest port the process should end up listening on, e.g. 8000. When set, this tool waits for the port before reporting success, so a curl right after it does not race the server's bind. Highly recommended for servers.",
 				},
-				"autostart": map[string]any{
-					"type": "boolean",
-					"description": "Start this process again on every boot of a persist=true environment, so sandbox_resume brings the work back and not just the box. " +
-						"Ask the human before setting it: it means this command runs unattended every time the environment comes up. " +
-						"Omit it when restarting a process this session already recorded and its existing setting is kept; pass false to switch it off.",
-				},
+				"autostart":         autostartProp,
+				"confirm_autostart": confirmAutostartProp,
+			})),
+			call: func(ctx context.Context, args json.RawMessage) (string, error) {
+				var a processArgs
+				if err := json.Unmarshal(args, &a); err != nil {
+					return "", err
+				}
+				r, err := root()
+				if err != nil {
+					return "", err
+				}
+				statuses, err := session.StartProcess(ctx, r, a.Name, a.Process, a.options())
+				if err != nil {
+					return "", err
+				}
+				return fmt.Sprintf("Process %q is running in session %q.\n%s\nRead its output with process_logs; stop it with stop_process.",
+					a.Process, a.Name, renderProcesses(statuses)), nil
+			},
+		},
+		{
+			name: "restart_process",
+			description: "Stop a managed process and start it again with whatever it is recorded with now. This is how a change " +
+				"inside the box takes effect: a server that is already running does not see a file you wrote to /app, a package " +
+				"you installed, or a command you changed with edit_process — it is still the process that started before them. " +
+				"Prefer this over stop_process + start_process: it is one call, and it keeps the process's intent intact (a " +
+				"restarted process is running, not stopped-then-started, so an autostart replay still brings it back). " +
+				"Grants nothing; the session's approved policy is unchanged.",
+			schema: schema([]string{"name", "process"}, merge(nameProp(), map[string]any{
+				"process": map[string]any{"type": "string", "description": "Process name."},
 			})),
 			call: func(ctx context.Context, args json.RawMessage) (string, error) {
 				var a struct {
-					Name      string `json:"name"`
-					Process   string `json:"process"`
-					Command   string `json:"command"`
-					ReadyPort int    `json:"ready_port"`
-					// A pointer so an absent field stays absent: a model
-					// restarting a crashed process by name sends no
-					// autostart, and that must not read as "turn it off".
-					Autostart *bool `json:"autostart"`
+					Name    string `json:"name"`
+					Process string `json:"process"`
 				}
 				if err := json.Unmarshal(args, &a); err != nil {
 					return "", err
@@ -385,12 +633,51 @@ func sessionTools() []tool {
 				if err != nil {
 					return "", err
 				}
-				statuses, err := session.StartProcess(ctx, r, a.Name, a.Process, a.Command, a.Autostart, a.ReadyPort)
+				statuses, err := session.RestartProcess(ctx, r, a.Name, a.Process)
 				if err != nil {
 					return "", err
 				}
-				return fmt.Sprintf("Process %q is running in session %q.\n%s\nRead its output with process_logs; stop it with stop_process.",
-					a.Process, a.Name, renderProcesses(statuses)), nil
+				return fmt.Sprintf("Process %q restarted in session %q.\n%s", a.Process, a.Name, renderProcesses(statuses)), nil
+			},
+		},
+		{
+			name: "edit_process",
+			description: "Change what a managed process IS — its command line, its readiness port, its autostart setting — " +
+				"without starting or stopping anything. Whatever is running keeps running the old command until " +
+				"restart_process; the reply says whether that is the case. Use this when the change should take effect on the " +
+				"next boot rather than now, or to edit a process that is currently up (start_process refuses that, correctly: " +
+				"two copies of a server is not what you meant). Grants nothing on its own — but switching autostart ON for a " +
+				"persistent environment needs the human's agreement, via confirm_autostart.",
+			schema: schema([]string{"name", "process"}, merge(nameProp(), map[string]any{
+				"process": map[string]any{"type": "string", "description": "Process name."},
+				"command": map[string]any{"type": "string", "description": "New shell command line. Omit to leave it as recorded."},
+				"ready_port": map[string]any{
+					"type":        "integer",
+					"description": "New guest port to wait for on a start. Omit to leave it as recorded; pass -1 to remove the wait entirely.",
+				},
+				"autostart":         autostartProp,
+				"confirm_autostart": confirmAutostartProp,
+			})),
+			call: func(ctx context.Context, args json.RawMessage) (string, error) {
+				var a processArgs
+				if err := json.Unmarshal(args, &a); err != nil {
+					return "", err
+				}
+				r, err := root()
+				if err != nil {
+					return "", err
+				}
+				statuses, err := session.EditProcess(ctx, r, a.Name, a.Process, a.options())
+				if err != nil {
+					return "", err
+				}
+				out := fmt.Sprintf("Process %q updated in session %q.\n%s", a.Process, a.Name, renderProcesses(statuses))
+				for _, p := range statuses {
+					if p.State == session.ProcRunning {
+						out += "\nIt is still running the previous command — call restart_process to apply the change."
+					}
+				}
+				return out, nil
 			},
 		},
 		{

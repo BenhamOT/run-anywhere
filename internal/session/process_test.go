@@ -140,7 +140,7 @@ func TestManagedProcessStartsListsAndStops(t *testing.T) {
 	root, _, guest := guestDaemon(t, testSpec(t, "work"))
 	ctx := context.Background()
 
-	statuses, err := StartProcess(ctx, root, "work", "web", "uv run uvicorn app:app --port 8000", nil, 0)
+	statuses, err := StartProcess(ctx, root, "work", "web", ProcessOptions{Command: "uv run uvicorn app:app --port 8000"})
 	if err != nil {
 		t.Fatalf("start_process: %v", err)
 	}
@@ -175,7 +175,7 @@ func TestManagedProcessStartsListsAndStops(t *testing.T) {
 	}
 
 	// Start it again by name alone: the command is part of the record.
-	if _, err := StartProcess(ctx, root, "work", "web", "", nil, 0); err != nil {
+	if _, err := StartProcess(ctx, root, "work", "web", ProcessOptions{}); err != nil {
 		t.Fatalf("restarting a known process by name: %v", err)
 	}
 	if _, err := StopProcess(ctx, root, "work", "web"); err != nil {
@@ -200,16 +200,16 @@ func TestStartProcessRejectsDuplicatesAndBadNames(t *testing.T) {
 	root, _, _ := guestDaemon(t, testSpec(t, "work"))
 	ctx := context.Background()
 
-	if _, err := StartProcess(ctx, root, "work", "web", "sleep 100", nil, 0); err != nil {
+	if _, err := StartProcess(ctx, root, "work", "web", ProcessOptions{Command: "sleep 100"}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := StartProcess(ctx, root, "work", "web", "sleep 100", nil, 0); err == nil {
+	if _, err := StartProcess(ctx, root, "work", "web", ProcessOptions{Command: "sleep 100"}); err == nil {
 		t.Error("starting an already-running process should be refused, not silently doubled")
 	}
-	if _, err := StartProcess(ctx, root, "work", "Web Server", "sleep 100", nil, 0); err == nil {
+	if _, err := StartProcess(ctx, root, "work", "Web Server", ProcessOptions{Command: "sleep 100"}); err == nil {
 		t.Error("a process name outside the safe alphabet should be refused")
 	}
-	if _, err := StartProcess(ctx, root, "work", "unknown", "", nil, 0); err == nil {
+	if _, err := StartProcess(ctx, root, "work", "unknown", ProcessOptions{}); err == nil {
 		t.Error("starting an unknown process with no command should be refused")
 	}
 }
@@ -223,7 +223,7 @@ func TestStartProcessReportsAnImmediateExit(t *testing.T) {
 	guest.logs["web"] = "Address already in use\n"
 	guest.mu.Unlock()
 
-	_, err := StartProcess(context.Background(), root, "work", "web", "serve --port 8000", nil, 0)
+	_, err := StartProcess(context.Background(), root, "work", "web", ProcessOptions{Command: "serve --port 8000"})
 	if err == nil {
 		t.Fatal("a process that exited immediately should be reported as a failure")
 	}
@@ -239,7 +239,7 @@ func TestProcessLogsComeBackSeparately(t *testing.T) {
 	guest.logs["web"] = "INFO: Uvicorn running on http://0.0.0.0:8000\n"
 	guest.mu.Unlock()
 
-	if _, err := StartProcess(ctx, root, "work", "web", "serve", nil, 0); err != nil {
+	if _, err := StartProcess(ctx, root, "work", "web", ProcessOptions{Command: "serve"}); err != nil {
 		t.Fatal(err)
 	}
 	out, err := ProcessLogs(ctx, root, "work", "web", 50)
@@ -261,7 +261,7 @@ func TestProcessOpsDoNotWaitOnTheExecQueue(t *testing.T) {
 	root, _, guest := guestDaemon(t, testSpec(t, "work"))
 	ctx := context.Background()
 
-	if _, err := StartProcess(ctx, root, "work", "web", "serve", nil, 0); err != nil {
+	if _, err := StartProcess(ctx, root, "work", "web", ProcessOptions{Command: "serve"}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -378,7 +378,7 @@ func TestRunningProcessKeepsTheSessionAlive(t *testing.T) {
 	spec.IdleSeconds = 1
 	root, _, guest := guestDaemon(t, spec)
 
-	if _, err := StartProcess(context.Background(), root, "alive", "web", "serve", nil, 0); err != nil {
+	if _, err := StartProcess(context.Background(), root, "alive", "web", ProcessOptions{Command: "serve"}); err != nil {
 		t.Fatal(err)
 	}
 	// Well past the idle timeout, with no client contact at all.
@@ -459,7 +459,7 @@ func TestRestartByNameKeepsAutostart(t *testing.T) {
 	guest.listening[8000] = true
 	guest.mu.Unlock()
 
-	if _, err := StartProcess(ctx, root, "box", "web", "serve --port 8000", autostartArg(true), 8000); err != nil {
+	if _, err := StartProcess(ctx, root, "box", "web", ProcessOptions{Command: "serve --port 8000", Autostart: autostartArg(true), ReadyPort: 8000, ConfirmAutostart: true}); err != nil {
 		t.Fatal(err)
 	}
 	// It dies on its own — a crash, not a stop, so nothing recorded intent.
@@ -469,7 +469,7 @@ func TestRestartByNameKeepsAutostart(t *testing.T) {
 
 	// Brought back the way a CLI without --autostart, or an MCP call with no
 	// autostart field, asks for it: command omitted, no opinion offered.
-	statuses, err := StartProcess(ctx, root, "box", "web", "", nil, 0)
+	statuses, err := StartProcess(ctx, root, "box", "web", ProcessOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -504,14 +504,14 @@ func TestExplicitFalseClearsAutostart(t *testing.T) {
 	root, _, guest := guestDaemon(t, spec)
 	ctx := context.Background()
 
-	if _, err := StartProcess(ctx, root, "box", "web", "serve", autostartArg(true), 0); err != nil {
+	if _, err := StartProcess(ctx, root, "box", "web", ProcessOptions{Command: "serve", Autostart: autostartArg(true), ConfirmAutostart: true}); err != nil {
 		t.Fatal(err)
 	}
 	guest.mu.Lock()
 	delete(guest.running, "web")
 	guest.mu.Unlock()
 
-	statuses, err := StartProcess(ctx, root, "box", "web", "", autostartArg(false), 0)
+	statuses, err := StartProcess(ctx, root, "box", "web", ProcessOptions{Autostart: autostartArg(false)})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -542,13 +542,13 @@ func TestAutostartProcessesComeBackOnResume(t *testing.T) {
 	root, _, _ := guestDaemon(t, spec)
 	ctx := context.Background()
 
-	if _, err := StartProcess(ctx, root, "box", "web", "serve --port 8000", autostartArg(true), 0); err != nil {
+	if _, err := StartProcess(ctx, root, "box", "web", ProcessOptions{Command: "serve --port 8000", Autostart: autostartArg(true), ConfirmAutostart: true}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := StartProcess(ctx, root, "box", "once", "one-off-job", nil, 0); err != nil {
+	if _, err := StartProcess(ctx, root, "box", "once", ProcessOptions{Command: "one-off-job"}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := StartProcess(ctx, root, "box", "worker", "worker", autostartArg(true), 0); err != nil {
+	if _, err := StartProcess(ctx, root, "box", "worker", ProcessOptions{Command: "worker", Autostart: autostartArg(true), ConfirmAutostart: true}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := StopProcess(ctx, root, "box", "worker"); err != nil {
@@ -592,7 +592,7 @@ func TestStartProcessWaitsForItsPort(t *testing.T) {
 	guest.mu.Lock()
 	guest.listening[8000] = true
 	guest.mu.Unlock()
-	if _, err := StartProcess(ctx, root, "work", "web", "serve --port 8000", nil, 8000); err != nil {
+	if _, err := StartProcess(ctx, root, "work", "web", ProcessOptions{Command: "serve --port 8000", ReadyPort: 8000}); err != nil {
 		t.Fatalf("start with a ready port that is listening: %v", err)
 	}
 
@@ -601,7 +601,7 @@ func TestStartProcessWaitsForItsPort(t *testing.T) {
 	guest.mu.Lock()
 	guest.logs["silent"] = "bound to the wrong interface\n"
 	guest.mu.Unlock()
-	_, err := StartProcess(ctx, root, "work", "silent", "serve --port 9999", nil, 9999)
+	_, err := StartProcess(ctx, root, "work", "silent", ProcessOptions{Command: "serve --port 9999", ReadyPort: 9999})
 	if err == nil {
 		t.Fatal("a process that never listened should be reported")
 	}
@@ -630,7 +630,7 @@ func TestManagedProcessIsNotAGrant(t *testing.T) {
 		t.Fatal("the fixture spec should be zero-grant")
 	}
 	root, _, _ := guestDaemon(t, spec)
-	if _, err := StartProcess(context.Background(), root, "z", "web", "serve", autostartArg(true), 0); err != nil {
+	if _, err := StartProcess(context.Background(), root, "z", "web", ProcessOptions{Command: "serve", Autostart: autostartArg(true), ConfirmAutostart: true}); err != nil {
 		t.Fatal(err)
 	}
 	st, err := LoadState(root, "z")
@@ -655,5 +655,209 @@ func TestPersistentApprovalMentionsProcesses(t *testing.T) {
 		if !strings.Contains(out, want) {
 			t.Errorf("approval summary missing %q:\n%s", want, out)
 		}
+	}
+}
+
+// Editing a process changes the record, not what is running. Both halves
+// matter: the edit has to stick, and the server that is up has to stay up
+// running the command it started with — an edit that silently swapped the
+// running process would be a restart nobody asked for, and one that silently
+// dropped the edit would be a change nobody made.
+func TestEditProcessLeavesTheRunningProcessAlone(t *testing.T) {
+	root, _, guest := guestDaemon(t, testSpec(t, "work"))
+	ctx := context.Background()
+
+	if _, err := StartProcess(ctx, root, "work", "web", ProcessOptions{Command: "serve --port 8000"}); err != nil {
+		t.Fatal(err)
+	}
+	statuses, err := EditProcess(ctx, root, "work", "web", ProcessOptions{
+		Command: "serve --port 9000", ReadyPort: 9000,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(statuses) != 1 {
+		t.Fatalf("edit returned %d processes, want 1", len(statuses))
+	}
+	switch {
+	case statuses[0].Command != "serve --port 9000":
+		t.Errorf("command = %q, want the edited one", statuses[0].Command)
+	case statuses[0].ReadyPort != 9000:
+		t.Errorf("ready port = %d, want the edited 9000", statuses[0].ReadyPort)
+	case statuses[0].State != ProcRunning:
+		// The reply's state is how a caller learns a restart is owed.
+		t.Errorf("state = %q, want %q — the old process is still up", statuses[0].State, ProcRunning)
+	}
+
+	// The edit is in the record a later boot reads, not only in the reply.
+	st, err := LoadState(root, "work")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if i := findProcess(st.Processes, "web"); i < 0 || st.Processes[i].Command != "serve --port 9000" {
+		t.Error("state.json did not keep the edited command")
+	}
+	// And the guest was never asked to stop or start anything.
+	guest.mu.Lock()
+	up := guest.running["web"]
+	guest.mu.Unlock()
+	if !up {
+		t.Error("editing a process took the running one down")
+	}
+
+	// Editing a process that does not exist is an error, not a creation: a
+	// typo must not silently record a process nothing ever started.
+	if _, err := EditProcess(ctx, root, "work", "wieb", ProcessOptions{Command: "serve"}); err == nil {
+		t.Error("editing an unknown process succeeded")
+	}
+	// And an edit that says nothing is a mistake worth reporting.
+	if _, err := EditProcess(ctx, root, "work", "web", ProcessOptions{}); err == nil {
+		t.Error("an edit with nothing to change succeeded")
+	}
+}
+
+// A restart is the apply step for anything that changed inside the box, so it
+// has to run what the process is recorded with NOW.
+func TestRestartProcessRunsTheEditedCommand(t *testing.T) {
+	root, _, guest := guestDaemon(t, testSpec(t, "work"))
+	ctx := context.Background()
+
+	if _, err := StartProcess(ctx, root, "work", "web", ProcessOptions{Command: "serve --port 8000"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := EditProcess(ctx, root, "work", "web", ProcessOptions{Command: "serve --port 9000"}); err != nil {
+		t.Fatal(err)
+	}
+	statuses, err := RestartProcess(ctx, root, "work", "web")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(statuses) != 1 || statuses[0].State != ProcRunning {
+		t.Fatalf("restart returned %+v, want one running process", statuses)
+	}
+	if statuses[0].Command != "serve --port 9000" {
+		t.Errorf("restarted with %q, want the edited command", statuses[0].Command)
+	}
+	guest.mu.Lock()
+	up := guest.running["web"]
+	guest.mu.Unlock()
+	if !up {
+		t.Error("the process is not running after a restart")
+	}
+}
+
+// A restart un-flips the off switch: a process that was stopped on purpose
+// and then restarted is running on purpose, so the next boot must bring it
+// back. Leaving Stopped set would make restart a way to lose an autostart
+// silently — the same class of bug as a restart-by-name dropping it.
+func TestRestartClearsTheDeliberateStop(t *testing.T) {
+	spec := persistentSpec("box")
+	root, _, guest := guestDaemon(t, spec)
+	ctx := context.Background()
+
+	if _, err := StartProcess(ctx, root, "box", "web", ProcessOptions{
+		Command: "serve", Autostart: autostartArg(true), ConfirmAutostart: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := StopProcess(ctx, root, "box", "web"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := RestartProcess(ctx, root, "box", "web"); err != nil {
+		t.Fatal(err)
+	}
+	st, err := LoadState(root, "box")
+	if err != nil {
+		t.Fatal(err)
+	}
+	i := findProcess(st.Processes, "web")
+	if i < 0 {
+		t.Fatal("the process record disappeared")
+	}
+	if st.Processes[i].Stopped {
+		t.Error("a restarted process is still recorded as stopped on purpose — the next boot would leave it down")
+	}
+
+	// Prove it by taking the box down and bringing it back.
+	if err := Stop(ctx, root, "box"); err != nil {
+		t.Fatal(err)
+	}
+	guest.mu.Lock()
+	guest.running = map[string]bool{}
+	guest.mu.Unlock()
+	startTestDaemonWithGuest(t, root, spec, guest)
+	listed, err := ListProcesses(ctx, root, "box")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range listed {
+		if p.Name == "web" && p.State != ProcRunning {
+			t.Errorf("web is %q after a resume, want running — the restart's intent was lost", p.State)
+		}
+	}
+}
+
+// Autostart on a persistent environment is the one process decision a human
+// has to be asked about, because it is agent-authored code running unattended
+// on every boot. Arming it needs the caller to say the human agreed;
+// everything else about a process needs nothing.
+func TestArmingAutostartOnAPersistentEnvironmentNeedsConfirmation(t *testing.T) {
+	root, _, _ := guestDaemon(t, persistentSpec("box"))
+	ctx := context.Background()
+
+	_, err := StartProcess(ctx, root, "box", "web", ProcessOptions{
+		Command: "serve", Autostart: autostartArg(true),
+	})
+	if err == nil {
+		t.Fatal("autostart was armed on a persistent environment with nobody asked")
+	}
+	if !strings.Contains(err.Error(), "confirm_autostart") {
+		t.Errorf("error %q does not say how to proceed once the human has approved", err)
+	}
+	// The refusal must not have recorded the process either way.
+	st, err := LoadState(root, "box")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if findProcess(st.Processes, "web") >= 0 {
+		t.Error("a refused start recorded the process anyway")
+	}
+
+	// Without autostart it just runs.
+	if _, err := StartProcess(ctx, root, "box", "web", ProcessOptions{Command: "serve"}); err != nil {
+		t.Fatalf("a process with no autostart should need no ceremony: %v", err)
+	}
+	// Arming it later, with the human's yes, works — and switching it back off
+	// needs nothing, because taking it away asks nothing of anyone.
+	if _, err := EditProcess(ctx, root, "box", "web", ProcessOptions{
+		Autostart: autostartArg(true), ConfirmAutostart: true,
+	}); err != nil {
+		t.Fatalf("arming autostart with confirmation failed: %v", err)
+	}
+	if _, err := EditProcess(ctx, root, "box", "web", ProcessOptions{Autostart: autostartArg(false)}); err != nil {
+		t.Errorf("switching autostart off should need no confirmation: %v", err)
+	}
+	// Re-stating an autostart that is already on is not arming it, so a
+	// restart by name must not start demanding a fresh yes.
+	if _, err := EditProcess(ctx, root, "box", "web", ProcessOptions{
+		Autostart: autostartArg(true), ConfirmAutostart: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := StartProcess(ctx, root, "box", "web", ProcessOptions{Autostart: autostartArg(true)}); err != nil {
+		if !strings.Contains(err.Error(), "already running") {
+			t.Errorf("re-stating an autostart that is already on demanded a new confirmation: %v", err)
+		}
+	}
+}
+
+// A session that keeps no disk has no next boot to replay anything on, so
+// autostart there asks nothing of a human.
+func TestArmingAutostartNeedsNothingWithoutADisk(t *testing.T) {
+	root, _, _ := guestDaemon(t, testSpec(t, "work"))
+	if _, err := StartProcess(context.Background(), root, "work", "web", ProcessOptions{
+		Command: "serve", Autostart: autostartArg(true),
+	}); err != nil {
+		t.Errorf("autostart on an ephemeral session should need no confirmation: %v", err)
 	}
 }
