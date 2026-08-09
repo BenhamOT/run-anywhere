@@ -44,8 +44,9 @@ is not zero-grant and goes through approval below.
 ## Anything that needs access: preflight, then a human
 
 1. `runanywhere sandbox preflight [<dir | github-url>] [flags] --json` —
-   nothing boots; it returns `summary`, `digest`, `zero_grant` and a
-   ready-to-run `start_command`. A local dir is mounted read-write at
+   nothing boots; it returns `summary`, `digest`, `zero_grant`,
+   `approval_required`, `approval_mode` and a ready-to-run
+   `start_command`. A local dir is mounted read-write at
    `/app`; a GitHub URL is fetched (tarball, no git) to a cache dir, and
    the resolved dir is what approval binds to; with neither, the session
    gets a private scratch workspace. Flags declare what the work needs:
@@ -67,16 +68,37 @@ is not zero-grant and goes through approval below.
      policy cannot re-attach to it
    - `--forward P`, `--secret NAME`, `--runtime NAME`, `--setenv K=V`
      (never secret values — use `--secret`), `--idle DURATION`
-2. Show `summary` to the human **verbatim** and ask for approval. Do not
-   paraphrase away packages, secrets, capabilities, or network entries;
-   the summary is the security boundary. A capability expands to hosts and
-   secret names on the screen — show that expansion, not just the name.
-3. Only after an explicit yes, run the returned `start_command` (it
-   carries `--approved=<digest>`). A digest mismatch means the policy
-   changed since review: re-preflight, re-ask.
+2. **`approval_mode` tells you which flow this machine uses — read it,
+   never guess or probe.**
 
-Never answer an approval prompt yourself, never pipe `y`, and never invent
-a digest. If the human declines, stop.
+   **`approval_mode: digest`** (the default): show `summary` to the human
+   **verbatim** and ask for approval. Do not paraphrase away packages,
+   secrets, capabilities, or network entries; the summary is the security
+   boundary. A capability expands to hosts and secret names on the screen
+   — show that expansion, not just the name. Only after an explicit yes,
+   run the returned `start_command` (it carries `--approved=<digest>`). A
+   digest mismatch means the policy changed since review: re-preflight,
+   re-ask.
+
+   **`approval_mode: gui`**: this machine requires the yes to happen in
+   the human's own RunAnywhere window, not in this conversation. Raise the
+   request and poll:
+
+       runanywhere sandbox approval request <same args as preflight>
+       runanywhere sandbox approval status <id> --wait 2m
+
+   (over MCP: `request_approval`, then poll `approval_status` — it never
+   waits, by design). Tell the human a request is waiting in their
+   RunAnywhere window (`runanywhere ui`). Once approved, run the same
+   `start_command` **promptly** — a yes is single-use and expires in
+   minutes. Raise each policy once: never re-file one that is pending, and
+   never re-raise one that was denied — the denial carries the human's
+   reason; ask them what to change instead. An expired request usually
+   means the window is not open; ask, don't loop.
+
+3. Never answer an approval prompt yourself, never pipe `y`, never invent
+   a digest, and never write into the approval queue's directory. If the
+   human declines, stop.
 
 The policy is fixed for the life of a boot, and nothing an exec does can
 widen it. When the work turns out to need something the policy does not

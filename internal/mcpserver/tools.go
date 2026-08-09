@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path"
@@ -13,6 +14,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"runanywhere/internal/approval/queue"
 	"runanywhere/internal/capability"
 	"runanywhere/internal/fetch"
 	"runanywhere/internal/secrets"
@@ -353,11 +355,99 @@ func sessionTools() []tool {
 					return "", err
 				}
 				if spec.ZeroGrant() {
-					return fmt.Sprintf("%s\nThis policy is zero-grant — no network, no secrets, no host access — so there is nothing to approve. Call sandbox_start with the same arguments; no digest needed.",
+					return fmt.Sprintf("%s\napproval_required: false\napproval_mode: none\nThis policy is zero-grant — no network, no secrets, no host access — so there is nothing to approve. Call sandbox_start with the same arguments; no digest needed.",
 						spec.Render()), nil
 				}
-				return fmt.Sprintf("%s\nApproval digest: %s\n\nShow the summary above to the human unedited. Once they explicitly approve, call sandbox_start with the same arguments plus approved=%q.",
+				// approval_mode is how the agent learns which flow this
+				// machine uses — one rule, not a guess.
+				if queue.RequireGUI() {
+					return fmt.Sprintf("%s\nApproval digest: %s\napproval_required: true\napproval_mode: gui\n\nThis machine requires GUI approval: call request_approval with the same arguments, tell the human a request is waiting in their RunAnywhere window, poll approval_status, and once approved call sandbox_start with approved=%q.",
+						spec.Render(), spec.Digest(), spec.Digest()), nil
+				}
+				return fmt.Sprintf("%s\nApproval digest: %s\napproval_required: true\napproval_mode: digest\n\nShow the summary above to the human unedited. Once they explicitly approve, call sandbox_start with the same arguments plus approved=%q.",
 					spec.Render(), spec.Digest(), spec.Digest()), nil
+			},
+		},
+		{
+			name: "request_approval",
+			description: "File a session policy in the human's approval queue, to be decided in the RunAnywhere window — a surface you do not compose. " +
+				"Use it when preflight reports approval_mode: gui (this machine requires GUI approval), or when the human asks to approve there. " +
+				"Takes the same arguments as preflight, files ONE pending request, and returns immediately with an id. It never waits: poll " +
+				"approval_status. Do not re-file the same policy while a request for it is pending, and never re-file one that was denied.",
+			schema: schema(nil, specProperties),
+			call: func(ctx context.Context, args json.RawMessage) (string, error) {
+				var a specArgs
+				if err := json.Unmarshal(args, &a); err != nil {
+					return "", err
+				}
+				spec, err := a.spec(ctx)
+				if err != nil {
+					return "", err
+				}
+				if spec.ZeroGrant() {
+					return "", fmt.Errorf("this policy is zero-grant — there is nothing a human could approve; call sandbox_start directly")
+				}
+				store, err := queue.Open("")
+				if err != nil {
+					return "", err
+				}
+				specJSON, err := json.Marshal(spec)
+				if err != nil {
+					return "", err
+				}
+				cwd, _ := os.Getwd()
+				rec, err := store.Request(queue.KindStart, specJSON, spec.Digest(), spec.Render(), queue.Requester{
+					PID: os.Getpid(), CWD: cwd, Client: "mcp",
+				})
+				if err != nil {
+					return "", err
+				}
+				return fmt.Sprintf("Approval request %s raised; it expires at %s.\nTell the human a request is waiting in their RunAnywhere window (`runanywhere ui`), then poll approval_status with this id. Once approved, call sandbox_start with the same arguments plus approved=%q — within %s, because a yes is single-use and short-lived.",
+					rec.ID, rec.ExpiresAt.Format(time.RFC3339), rec.Digest, queue.DefaultApprovalTTL), nil
+			},
+		},
+		{
+			name: "approval_status",
+			description: "Report the current decision on an approval request. Returns IMMEDIATELY — there is deliberately no wait parameter, because " +
+				"this server dispatches tool calls one at a time: a blocking wait here would stall every other tool (sandbox_exec on unrelated " +
+				"sessions, even ping) and your own timeout would then cancel the call while the human is mid-decision. Poll it instead, at a " +
+				"respectful interval (a few seconds), and tell the human you are waiting on their RunAnywhere window.",
+			schema: schema([]string{"id"}, map[string]any{
+				"id": map[string]any{"type": "string", "description": "Request id from request_approval."},
+			}),
+			call: func(ctx context.Context, args json.RawMessage) (string, error) {
+				var a struct {
+					ID string `json:"id"`
+				}
+				if err := json.Unmarshal(args, &a); err != nil {
+					return "", err
+				}
+				store, err := queue.Open("")
+				if err != nil {
+					return "", err
+				}
+				rec, err := store.Get(a.ID)
+				if err != nil {
+					return "", err
+				}
+				switch rec.Status {
+				case queue.StatusApproved:
+					return fmt.Sprintf("APPROVED by %s at %s. Start within %s (the yes is single-use): call sandbox_start with the same arguments plus approved=%q.",
+						rec.DecidedBy, rec.Decided.Format(time.RFC3339), time.Until(rec.ApprovalExpires).Round(time.Second), rec.Digest), nil
+				case queue.StatusDenied:
+					reason := rec.DenyReason
+					if reason == "" {
+						reason = "(no reason given)"
+					}
+					return fmt.Sprintf("DENIED: %s\nDo NOT raise the same policy again — ask the human what to change.", reason), nil
+				case queue.StatusPending:
+					return fmt.Sprintf("Still pending (raised %s ago; expires in %s). The human decides it in their RunAnywhere window.",
+						time.Since(rec.Created).Round(time.Second), time.Until(rec.ExpiresAt).Round(time.Second)), nil
+				case queue.StatusExpired:
+					return "EXPIRED — the human may not have the RunAnywhere window open. Ask them, then raise the request again.", nil
+				default:
+					return fmt.Sprintf("Request %s is %s.", rec.ID, rec.Status), nil
+				}
 			},
 		},
 		{
@@ -381,14 +471,6 @@ func sessionTools() []tool {
 				if err != nil {
 					return "", err
 				}
-				switch {
-				case a.Approved != "":
-					if a.Approved != spec.Digest() {
-						return "", fmt.Errorf("approved digest does not match this policy (got %s, policy is %s) — run preflight again and have the human approve the current summary", a.Approved, spec.Digest())
-					}
-				case !spec.ZeroGrant():
-					return "", fmt.Errorf("this policy grants capabilities, so it needs human approval: call preflight, show the summary to the human, and pass the digest as approved")
-				}
 				secretValues, err := session.ResolveSecrets(secrets.NewStore(), spec.AppID(), spec.EffectiveSecretNames())
 				if err != nil {
 					return "", err
@@ -398,9 +480,15 @@ func sessionTools() []tool {
 					return "", err
 				}
 				var progress bytes.Buffer
+				// The digest gate lives in session.Start — one gate, one
+				// place; only the wording of a missing approval is ours.
 				st, err := session.Start(ctx, session.StartOptions{
 					Root: r, Spec: spec, SecretValues: secretValues, Progress: &progress,
+					Approved: a.Approved,
 				})
+				if errors.Is(err, session.ErrNeedsApproval) {
+					return "", fmt.Errorf("this policy grants capabilities, so it needs human approval: call preflight, show the summary to the human, and pass the digest as approved")
+				}
 				if err != nil {
 					return "", err
 				}

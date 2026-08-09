@@ -161,6 +161,15 @@ history, and are injected by name (`--secret NAME`):
 printf %s "$TOKEN" | runanywhere secret set --repo ./repo MY_TOKEN
 ```
 
+And `runanywhere ui` is the human's window: a loopback-only web UI that
+lists every sandbox on the machine, shows each one's full approved policy,
+controls its lifecycle, edits policies through the same re-approval path as
+`sandbox update`, and holds the approval queue agents can raise requests
+into. It can see and stop boxes but cannot run commands in them, touch
+their files, or start new ones. It prints a single-use link authenticated
+by a bearer token (never in a URL after that first click) and serves
+127.0.0.1 only — reach it from another machine with `ssh -L`.
+
 ## Platform support
 
 Both backends give the same session surface, the same approval flow and the

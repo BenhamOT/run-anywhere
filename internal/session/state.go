@@ -215,43 +215,59 @@ func List(root string) ([]Info, error) {
 		if !e.IsDir() {
 			continue
 		}
-		st, err := LoadState(root, e.Name())
-		if err != nil {
-			// A dir without readable state is still a claim on the
-			// name; surface it as dead rather than hiding it.
-			infos = append(infos, Info{State: State{Spec: Spec{Name: e.Name()}}, Live: "dead"})
-			continue
-		}
-		info := Info{State: *st, Live: "dead"}
-		switch {
-		case st.Alive(root):
-			switch st.Status {
-			case StatusReady:
-				info.Live = "running"
-			case StatusStarting:
-				info.Live = "starting"
-			case StatusPaused:
-				info.Live = "paused"
-			}
-		case st.Status == StatusStopped:
-			// Parked, not wreckage: the daemon is gone on purpose and the
-			// environment's disk is waiting for `sandbox resume`.
-			info.Live = "stopped"
-		}
-		switch info.Live {
-		case "running", "starting", "paused":
-			since := st.Booted
-			if since.IsZero() {
-				since = st.Created
-			}
-			info.Uptime = time.Since(since).Round(time.Second).String()
-		}
-		infos = append(infos, info)
+		infos = append(infos, infoFor(root, e.Name()))
 	}
 	sort.Slice(infos, func(i, j int) bool {
 		return infos[i].State.Spec.Name < infos[j].State.Spec.Name
 	})
 	return infos, nil
+}
+
+// InfoFor is List's answer for a single name — the recorded state plus a
+// liveness verdict derived from the daemon's lock, never from a socket and
+// never from a remembered pid, so it is a genuinely live answer with zero
+// daemon contact. It returns an error satisfying os.IsNotExist when nothing
+// claims the name.
+func InfoFor(root, name string) (Info, error) {
+	if _, err := os.Stat(Dir(root, name)); err != nil {
+		return Info{}, err
+	}
+	return infoFor(root, name), nil
+}
+
+// infoFor builds one Info row for a session dir that exists.
+func infoFor(root, name string) Info {
+	st, err := LoadState(root, name)
+	if err != nil {
+		// A dir without readable state is still a claim on the name;
+		// surface it as dead rather than hiding it.
+		return Info{State: State{Spec: Spec{Name: name}}, Live: "dead"}
+	}
+	info := Info{State: *st, Live: "dead"}
+	switch {
+	case st.Alive(root):
+		switch st.Status {
+		case StatusReady:
+			info.Live = "running"
+		case StatusStarting:
+			info.Live = "starting"
+		case StatusPaused:
+			info.Live = "paused"
+		}
+	case st.Status == StatusStopped:
+		// Parked, not wreckage: the daemon is gone on purpose and the
+		// environment's disk is waiting for `sandbox resume`.
+		info.Live = "stopped"
+	}
+	switch info.Live {
+	case "running", "starting", "paused":
+		since := st.Booted
+		if since.IsZero() {
+			since = st.Created
+		}
+		info.Uptime = time.Since(since).Round(time.Second).String()
+	}
+	return info
 }
 
 // Remove deletes a session's state dir — for a persistent environment,

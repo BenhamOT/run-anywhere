@@ -20,10 +20,12 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	"path/filepath"
 	"regexp"
 	"sort"
 	"strings"
 	"time"
+	"unicode"
 
 	"runanywhere/internal/capability"
 	"runanywhere/internal/egress"
@@ -115,11 +117,56 @@ type Spec struct {
 
 var validName = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,40}$`)
 
+// validEnvName is the alphabet for secret names and SetEnv keys. They are
+// environment variable names, so this is the natural alphabet — the
+// restriction costs nothing legitimate and closes a real hole: both are
+// rendered into the approval summary's fixed label layout, where a crafted
+// "name" containing a newline writes its own approval lines.
+var validEnvName = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]{0,63}$`)
+
+// maxRepoDirLen bounds RepoDir; beyond any real path, and a summary line
+// nobody can read is a summary nobody approved.
+const maxRepoDirLen = 4096
+
+// validateRenderable refuses control and invisible characters in a string
+// destined for the approval summary. Render() writes user-controlled
+// strings into a fixed label layout with no escaping, and its output goes
+// to a terminal and into MCP tool text — so a newline forges rows, an ANSI
+// escape rewrites rows already printed, and a bidi override (U+202A–U+202E,
+// U+2066–U+2069, all category Cf) makes "allow evil.example" read
+// right-to-left as something else. The project already applied exactly this
+// reasoning to hostnames (egress.canonName refuses non-ASCII); this closes
+// the same gap for the other fields on the same screen — at the source, so
+// terminal, MCP and GUI are all covered at once.
+func validateRenderable(field, s string) error {
+	for _, r := range s {
+		if unicode.Is(unicode.Cc, r) || unicode.Is(unicode.Cf, r) ||
+			unicode.Is(unicode.Zl, r) || unicode.Is(unicode.Zp, r) {
+			return fmt.Errorf("%s contains a control or invisible character (U+%04X) — the approval summary must read exactly as it will be enforced", field, r)
+		}
+	}
+	return nil
+}
+
+// ValidateName checks a session name against the one alphabet a name must
+// satisfy everywhere it is used. A name becomes a directory under the
+// session root, a socket path, and a URL path segment, so this is a
+// filesystem guard as much as an ergonomic one: any surface that turns
+// caller input into a session path (the CLI, the MCP server, the UI
+// server) must call this before touching the filesystem — a router's
+// wildcard blocks a literal "/" but not "..".
+func ValidateName(name string) error {
+	if !validName.MatchString(name) {
+		return fmt.Errorf("session name %q must be lowercase letters, digits, and hyphens (max 41 chars)", name)
+	}
+	return nil
+}
+
 // Validate checks the parts of a spec that would otherwise fail obscurely
 // later (the name becomes a directory and a socket path).
 func (s *Spec) Validate() error {
-	if !validName.MatchString(s.Name) {
-		return fmt.Errorf("session name %q must be lowercase letters, digits, and hyphens (max 41 chars)", s.Name)
+	if err := ValidateName(s.Name); err != nil {
+		return err
 	}
 	rt, err := toolchain.Lookup(s.Runtime)
 	if err != nil {
@@ -131,6 +178,35 @@ func (s *Spec) Validate() error {
 	for _, p := range s.ForwardPorts {
 		if p < 1 || p > 65535 {
 			return fmt.Errorf("forward port %d out of range", p)
+		}
+	}
+	// The remaining fields reach Render() — the one human gate this
+	// product has — so what cannot render legibly is refused here, for
+	// every surface at once. See validateRenderable.
+	if s.RepoDir != "" {
+		if len(s.RepoDir) > maxRepoDirLen {
+			return fmt.Errorf("repo dir is %d bytes — longer than any real path, and the approval summary must stay readable", len(s.RepoDir))
+		}
+		if err := validateRenderable("repo dir", s.RepoDir); err != nil {
+			return err
+		}
+		// Clean-stable: a path that re-spells itself under filepath.Clean
+		// can read as one directory and mount another.
+		if filepath.Clean(s.RepoDir) != s.RepoDir {
+			return fmt.Errorf("repo dir %q is not a clean path — spell it as %q", s.RepoDir, filepath.Clean(s.RepoDir))
+		}
+	}
+	for _, name := range s.SecretNames {
+		if !validEnvName.MatchString(name) {
+			return fmt.Errorf("secret name %q must be an environment variable name: letters, digits, and underscores, not starting with a digit (max 64 chars)", name)
+		}
+	}
+	for k, v := range s.SetEnv {
+		if !validEnvName.MatchString(k) {
+			return fmt.Errorf("env key %q must be an environment variable name: letters, digits, and underscores, not starting with a digit (max 64 chars)", k)
+		}
+		if err := validateRenderable(fmt.Sprintf("env value for %s", k), v); err != nil {
+			return err
 		}
 	}
 	if err := capability.Validate(s.Capabilities); err != nil {

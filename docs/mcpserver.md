@@ -10,8 +10,10 @@ parts (daemon, lifecycle, policy) live there, protocol-agnostic.
 
 | Tool | Maps to |
 | --- | --- |
-| `preflight` | `Spec.Render()` + `Spec.Digest()` — no side effects |
-| `sandbox_start` | digest check (waived for zero-grant), `session.ResolveSecrets`, `session.Start` |
+| `preflight` | `Spec.Render()` + `Spec.Digest()` + this machine's `approval_mode` — no side effects |
+| `request_approval` | `queue.Request` — file the policy in the human's RunAnywhere window; returns an id immediately |
+| `approval_status` | `queue.Get` — the decision so far; never blocks (no wait parameter, deliberately: this server dispatches synchronously, and a blocking wait would stall every other tool while the human decides) |
+| `sandbox_start` | `session.ResolveSecrets`, `session.Start` — which holds the digest gate (waived for zero-grant) and, under `approval.require_gui`, consumes the queue record |
 | `preflight_update` | `Spec.RenderUpdate()` + `Spec.UpdateDigest()` for an existing box — no side effects |
 | `sandbox_update` | transition-digest check (never waived), `session.Update` — re-approve a box's policy and restart it under it |
 | `sandbox_exec` | `session.Exec` with a timeout and a 64 KB output tail |
@@ -33,12 +35,16 @@ parts (daemon, lifecycle, policy) live there, protocol-agnostic.
 | `sandbox_destroy` | `session.Destroy` — the only thing that deletes a durable environment |
 | `execute_code` | the composed interpreter shape (below) |
 
-The approval contract is identical to the CLI's and enforced
-server-side: `preflight` returns the human-readable summary plus the
-digest as a tool result (its description instructs the model to show the
-summary verbatim and get explicit approval), and `sandbox_start` refuses
-any digest that doesn't match the policy it was given — or, absent a
-digest, any policy that isn't zero-grant. A model cannot skip the human:
+The approval contract is identical to the CLI's because it is the same
+code: the digest gate lives in `session.Start` (one gate, one place; this
+server keeps only its own wording, by matching `session.ErrNeedsApproval`).
+`preflight` returns the human-readable summary, the digest, and
+`approval_mode` — `digest` (show the summary, get a yes, pass the digest)
+or `gui` (this machine's config.json sets `approval.require_gui`: raise
+`request_approval`, poll `approval_status`, and the eventual start consumes
+the single-use queue record; see `docs/approval.md`). `sandbox_start`
+refuses any digest that doesn't match the policy it was given — or, absent
+a digest, any policy that isn't zero-grant. A model cannot skip the human:
 inventing a digest fails closed, and the only approval-free start is a
 spec granting nothing (no repo dir, no network, no registries, no
 packages, no secrets, no capabilities, no forwarded ports, and nothing

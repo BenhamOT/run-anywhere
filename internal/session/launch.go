@@ -10,11 +10,17 @@ import (
 	"syscall"
 	"time"
 
+	"runanywhere/internal/approval/queue"
 	"runanywhere/internal/secrets"
 )
 
-// StartOptions configures Start. Approval must already have happened —
-// Start boots the VM; the digest gate lives with the caller (CLI, MCP).
+// ErrNeedsApproval marks a start of a granting policy that carried no
+// approval. Surfaces wrap it with their own instructions — the CLI names
+// the preflight command, the MCP server names the preflight tool — but the
+// gate itself lives in Start, once.
+var ErrNeedsApproval = errors.New("needs human approval")
+
+// StartOptions configures Start.
 type StartOptions struct {
 	Root string
 	Spec Spec
@@ -33,13 +39,28 @@ type StartOptions struct {
 	// the state that is already there — carry it over and re-bind it, rather
 	// than treat it as a stale claim to reap or a disk to refuse. Only
 	// session.Update sets it, and only after the transition digest checked
-	// out.
+	// out — an update carries its own approval, so the digest gate below
+	// does not run again here.
 	Update bool
+	// Approved is the digest of the human's yes: from `preflight`'s output
+	// over the agent path, or the spec's own digest when a human just
+	// approved interactively at a TTY. Start refuses a granting policy
+	// whose Approved is absent or stale — the digest gate lives HERE, once,
+	// not per-surface.
+	Approved string
+	// Resumed marks a boot of an environment under the policy it already
+	// recorded. Nothing can widen on a resume, so the approval gate does
+	// not run; claim still refuses a disk whose digest differs.
+	Resumed bool
 }
 
 // Start claims the session name, spawns the detached daemon process that
 // owns the VM, and waits until the session is ready (or the daemon dies,
 // in which case the log tail comes back in the error).
+//
+// Order matters and is fixed: Validate → digest gate → (opt-in) consume a
+// GUI approval record → claim → spawn. The record is spent before the
+// daemon spawns so a boot-crash loop cannot replay one yes.
 func Start(ctx context.Context, opts StartOptions) (*State, error) {
 	spec := opts.Spec
 	if err := spec.Validate(); err != nil {
@@ -50,6 +71,33 @@ func Start(ctx context.Context, opts StartOptions) (*State, error) {
 	}
 	if opts.Timeout == 0 {
 		opts.Timeout = 15 * time.Minute
+	}
+
+	digest := spec.Digest()
+	if opts.Approved != "" && opts.Approved != digest {
+		return nil, fmt.Errorf("approved digest does not match this session policy (approved %s, policy is %s) — the policy changed since it was shown; re-run preflight and re-approve", opts.Approved, digest)
+	}
+	// ZeroGrant is the exemption predicate, exactly as it always was for
+	// the digest ceremony — which is what keeps execute_code a single tool
+	// call. Resume re-boots an already-approved policy; an update carries
+	// its own transition approval.
+	if !spec.ZeroGrant() && !opts.Resumed && !opts.Update {
+		if opts.Approved == "" {
+			return nil, fmt.Errorf("session %q grants capabilities — network, registries, packages, secrets, a host directory, ports, or persistence — and %w", spec.Name, ErrNeedsApproval)
+		}
+		// Opt-in enforcement: with approval.require_gui set in this user's
+		// config.json, a yes must exist as a queue record raised through
+		// the GUI — a window the agent does not compose — and is spent by
+		// this exact policy: digest AND summary, byte-compared.
+		if queue.RequireGUI() {
+			store, err := queue.Open("")
+			if err != nil {
+				return nil, err
+			}
+			if err := store.Consume(digest, spec.Render()); err != nil {
+				return nil, fmt.Errorf("this machine requires GUI approval for sessions above zero-grant: %w", err)
+			}
+		}
 	}
 
 	if _, err := claim(opts.Root, spec, opts.Update); err != nil {
@@ -278,6 +326,10 @@ func Resume(ctx context.Context, opts ResumeOptions) (*State, error) {
 		SecretValues: secretValues,
 		Progress:     opts.Progress,
 		Timeout:      opts.Timeout,
+		// The recorded policy was approved when the environment was
+		// created (or last updated); a resume re-boots it and can widen
+		// nothing, so the approval gate does not run again.
+		Resumed: true,
 	})
 }
 

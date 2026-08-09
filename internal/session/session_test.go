@@ -54,6 +54,68 @@ func TestSpecValidate(t *testing.T) {
 	}
 }
 
+// TestValidateRefusesUnrenderableFields: the approval summary is the one
+// human gate this product has, and Render() writes these fields into a
+// fixed label layout with no escaping. A value that could forge or rewrite
+// summary lines — newlines, ANSI escapes, bidi overrides — is refused at
+// the source, which covers the terminal, MCP, and GUI surfaces at once.
+func TestValidateRefusesUnrenderableFields(t *testing.T) {
+	bad := []Spec{
+		// Secret names: no validation at all before this — and they render.
+		{Name: "w", SecretNames: []string{"KEY\nNetwork all"}},
+		{Name: "w", SecretNames: []string{"KEY WITH SPACE"}},
+		{Name: "w", SecretNames: []string{"1KEY"}},
+		{Name: "w", SecretNames: []string{""}},
+		// SetEnv keys: only the K=V split checked before this.
+		{Name: "w", SetEnv: map[string]string{"K\x1b[2A": "v"}},
+		{Name: "w", SetEnv: map[string]string{"K-DASH": "v"}},
+		// SetEnv values: ANSI escapes rewrite rows already printed.
+		{Name: "w", SetEnv: map[string]string{"K": "v\x1b[2K\rNetwork none"}},
+		{Name: "w", SetEnv: map[string]string{"K": "v\nExtra row"}},
+		// Bidi override: reverses how a summary line reads.
+		{Name: "w", SetEnv: map[string]string{"K": "v‮moc.live"}},
+		// RepoDir: an agent can CREATE a directory with a hostile name.
+		{Name: "w", RepoDir: "/tmp/x\n  Network   none"},
+		{Name: "w", RepoDir: "/tmp/x⁦hidden"},
+		{Name: "w", RepoDir: "/tmp/../tmp/x"}, // not Clean-stable
+		{Name: "w", RepoDir: "/" + strings.Repeat("a", 5000)},
+	}
+	for _, s := range bad {
+		if err := s.Validate(); err == nil {
+			t.Errorf("Validate(%+v) accepted a spec that can forge the approval screen", s)
+		}
+	}
+	ok := []Spec{
+		{Name: "w", SecretNames: []string{"ANTHROPIC_API_KEY", "_KEY2"}},
+		{Name: "w", SetEnv: map[string]string{"UV_PROJECT_ENVIRONMENT": "$HOME/venv", "MODE": "hello world; a|b"}},
+		{Name: "w", RepoDir: "/tmp/repo with spaces"},
+	}
+	for _, s := range ok {
+		if err := s.Validate(); err != nil {
+			t.Errorf("Validate(%+v) rejected a legitimate spec: %v", s, err)
+		}
+	}
+}
+
+func TestValidateName(t *testing.T) {
+	// ValidateName is the filesystem guard callers outside this package
+	// (the UI server) use before turning a name into a path; the traversal
+	// spellings matter more than the ergonomic ones.
+	bad := []string{"", "Work", "wo rk", "-work", "..", "../evil", "a/b",
+		"%2e%2e%2f", "a.b", strings.Repeat("a", 42)}
+	for _, name := range bad {
+		if err := ValidateName(name); err == nil {
+			t.Errorf("ValidateName(%q) accepted an invalid name", name)
+		}
+	}
+	ok := []string{"w", "work-2", "a1-b2", strings.Repeat("a", 41)}
+	for _, name := range ok {
+		if err := ValidateName(name); err != nil {
+			t.Errorf("ValidateName(%q) rejected a valid name: %v", name, err)
+		}
+	}
+}
+
 func TestZeroGrant(t *testing.T) {
 	zero := []Spec{
 		{Name: "z"},
@@ -568,6 +630,149 @@ func TestDaemonIdleTimeout(t *testing.T) {
 	}
 	if backend.CloseCount() == 0 {
 		t.Error("idle shutdown did not close the sandbox instance")
+	}
+}
+
+// TestOpActivityClassification pins the idle-timer classification of every
+// socket op. The table under test IS the dispatch (opTable carries the
+// handler and the classification together), so this cannot silently miss an
+// op the daemon serves: a new op fails the length check until it is
+// classified here, deliberately.
+func TestOpActivityClassification(t *testing.T) {
+	want := map[string]bool{
+		// Work: someone is using the box.
+		"exec":            true,
+		"install":         true,
+		"write_file":      true,
+		"read_file":       true, // an agent reading results out of /app is working
+		"list_files":      true,
+		"start_process":   true,
+		"stop_process":    true,
+		"restart_process": true,
+		"edit_process":    true,
+		"resume":          true, // someone just asked for the box back
+		// Observation, or leaving: must not keep the box alive.
+		"ping":           false,
+		"list_processes": false,
+		"process_logs":   false,
+		"pause":          false, // pausing and walking away is not activity
+		"stop":           false, // moot: the stop wins the race regardless
+	}
+	for op, activity := range want {
+		entry, ok := opTable[op]
+		if !ok {
+			t.Errorf("op %q is in this table but not dispatched", op)
+			continue
+		}
+		if entry.activity != activity {
+			t.Errorf("op %q classified activity=%v, want %v", op, entry.activity, activity)
+		}
+	}
+	for op := range opTable {
+		if _, ok := want[op]; !ok {
+			t.Errorf("op %q is dispatched but not classified in this test — decide whether it is work or observation", op)
+		}
+	}
+}
+
+// TestReadOnlyOpsDoNotResetIdle: observation is not activity. A client that
+// polls status must not keep a box alive by accident — that was the bug: an
+// MCP agent polling list_processes got a keep-alive it never asked for.
+func TestReadOnlyOpsDoNotResetIdle(t *testing.T) {
+	spec := Spec{Name: "watched", Persist: true, IdleSeconds: 1}
+	root, _ := startTestDaemon(t, spec)
+
+	// Hammer the read-only ops well past the idle timeout. Errors are
+	// expected once the daemon stops mid-hammer.
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		Ping(root, "watched")
+		ListProcesses(context.Background(), root, "watched")
+		time.Sleep(50 * time.Millisecond)
+	}
+
+	waitForStopped(t, root, "watched")
+	st, err := LoadState(root, "watched")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.StopReason != StopIdle {
+		t.Errorf("StopReason = %q, want %q — polling kept the session alive", st.StopReason, StopIdle)
+	}
+}
+
+// TestExecResetsIdle is the converse: work IS activity, for its whole
+// duration.
+func TestExecResetsIdle(t *testing.T) {
+	spec := Spec{Name: "busy", IdleSeconds: 1}
+	root, _ := startTestDaemon(t, spec)
+
+	// Keep running commands past several idle windows; the box must survive.
+	var out bytes.Buffer
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, err := Exec(context.Background(), root, "busy", "echo hi", &out, &out); err != nil {
+			t.Fatalf("session idled out under a client running commands: %v", err)
+		}
+		time.Sleep(400 * time.Millisecond)
+	}
+	if _, err := Ping(root, "busy"); err != nil {
+		t.Fatalf("session gone right after its last exec: %v", err)
+	}
+
+	// And once the work stops, the idle timer is still doing its job.
+	waitForGone(t, root, "busy")
+}
+
+// TestPauseDoesNotKeepASessionAlive: pausing and walking away must not hold
+// the box open — the pause is the walking away.
+func TestPauseDoesNotKeepASessionAlive(t *testing.T) {
+	spec := Spec{Name: "parked", Persist: true, IdleSeconds: 1}
+	root, _ := startTestDaemon(t, spec)
+
+	if _, err := Pause(root, "parked"); err != nil {
+		t.Fatal(err)
+	}
+	waitForStopped(t, root, "parked")
+	st, err := LoadState(root, "parked")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.StopReason != StopIdle {
+		t.Errorf("StopReason = %q, want %q", st.StopReason, StopIdle)
+	}
+}
+
+// waitForStopped waits for a persistent session to park itself
+// (StatusStopped in state.json, daemon lock released).
+func waitForStopped(t *testing.T, root, name string) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		st, err := LoadState(root, name)
+		held, _ := lockHeld(root, name)
+		if err == nil && st.Status == StatusStopped && !held {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("session %q never parked itself", name)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
+// waitForGone waits for an ephemeral session's dir to be removed.
+func waitForGone(t *testing.T, root, name string) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		if _, err := os.Stat(Dir(root, name)); os.IsNotExist(err) {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("session %q was never reaped", name)
+		}
+		time.Sleep(50 * time.Millisecond)
 	}
 }
 

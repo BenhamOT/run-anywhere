@@ -4,12 +4,20 @@ One file per package under `internal/`, describing what the package does,
 its public surface, and the invariants it upholds.
 
 RunAnywhere's purpose is giving AI agents a safe local sandbox to execute
-code in. The agent surface:
+code in. Most packages serve the agent; one serves the human who approved
+what the agent runs. The agent surface:
 
 | Package | Role |
 | --- | --- |
 | [session](session.md) | Persistent sandbox sessions: spec + approval digest, daemon, socket protocol, file transfer, package installs, lifecycle, durable environments |
 | [mcpserver](mcpserver.md) | The session surface over MCP (stdio) for any MCP client, plus `execute_code` and request/tool-call logging |
+
+The human surface:
+
+| Package | Role |
+| --- | --- |
+| [uiserver](uiserver.md) | `runanywhere ui`: a loopback-only web UI listing every sandbox, its approved policy, lifecycle controls, policy editing, and the approval queue — sees and stops boxes, never execs in them |
+| [approval](approval.md) | The preflight/update rendering pair shared by CLI, MCP, and UI, plus the approval queue (`approval/queue`) and the opt-in GUI-approval gate |
 
 What sessions are built from:
 
@@ -32,5 +40,4 @@ What sessions are built from:
 
 See CLAUDE.md's build order and known gaps for what is shipped and what is
 next. The deeper work beyond the shipped `internal/capability` slice is
-per-API egress scoping, capability scope enforcement, and a control-plane
-surface.
+per-API egress scoping and capability scope enforcement.

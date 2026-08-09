@@ -49,7 +49,21 @@ process owning one `sandbox.Instance`:
   zero-grant keeps it in full. This is what makes the code-interpreter
   shape (`execute_code` over MCP) a single tool call.
 - `Spec.Render()` — the human approval summary; the single source of
-  what a human sees before granting a session its policy.
+  what a human sees before granting a session its policy. `Validate`
+  guards its legibility at the source: secret names and `SetEnv` keys must
+  be environment-variable names, and `SetEnv` values and `RepoDir` refuse
+  control and invisible characters (Cc/Cf/Zl/Zp — newlines that forge
+  rows, ANSI escapes that rewrite them, bidi overrides that reverse them),
+  with `RepoDir` also `filepath.Clean`-stable and length-capped. The same
+  reasoning `egress.canonName` applies to hostnames, extended to the other
+  fields on the same screen — closed once, for the terminal, MCP, and GUI
+  alike.
+- `ValidateName` — the session-name alphabet as an exported guard. A name
+  becomes a directory, a socket path, and a URL segment, so any surface
+  turning caller input into a session path calls this before touching the
+  filesystem. `InfoFor` is `List` for one name — liveness from the
+  daemon's flock, zero daemon contact — which is what the UI's disk-only
+  routes are built on.
 
 ## Anatomy
 
@@ -65,7 +79,19 @@ process owning one `sandbox.Instance`:
                           handed over as sandbox.Spec.StateDir
 ```
 
-`Start` (launch.go) claims the name via `claim()` (reaping a stale dir
+`Start` (launch.go) is also where the **approval gate** lives — once, for
+every surface, in a fixed order: `Validate` → digest match
+(`StartOptions.Approved` must equal the spec's digest for anything above
+zero-grant; surfaces wrap `ErrNeedsApproval` with their own wording) →
+opt-in GUI-record consumption (`approval.require_gui` in the user's
+config.json makes Start spend a queue record whose digest AND summary
+byte-match this policy — `internal/approval/queue`, `docs/approval.md`) →
+`claim` → spawn. `Resumed` and `Update` are the exemptions: nothing widens
+on a resume, and an update carries its own transition approval. The record
+is spent before the daemon spawns, so a boot-crash loop cannot replay one
+yes.
+
+`Start` then claims the name via `claim()` (reaping a stale dir
 whose pid is dead, and re-attaching rather than reaping a persistent
 environment — see Lifecycle), writes `state.json`, and spawns the same
 binary as a detached
@@ -229,6 +255,18 @@ same legibility-over-convenience call `--persist` made.
   box up rather than killing a process that may well be alive — max-age
   still caps it either way. A *paused* box is running nothing, so it idles
   out as before.
+
+  "Client activity" is classified **per op, as data**: `opTable` in
+  daemon.go carries each socket op's handler and its idle classification
+  side by side, so the two cannot drift. Work counts — exec, install, the
+  file ops (an agent reading results out of `/app` for 40 minutes is
+  working), the process verbs, resume. Observation does not: `ping`,
+  `list_processes` and `process_logs` reset nothing, so a UI or an agent
+  polling status cannot keep a box alive by accident — and `pause` does
+  not either, because pausing and walking away *is* the walking away. An
+  activity op touches the timer on the way in and the way out, so a long
+  exec's whole duration is activity. `TestOpActivityClassification` pins
+  the table.
 - **Max age** — `MaxAge()` > 0 caps total lifetime regardless of
   activity (default: none) — the ceiling on "agents can spin up VMs
   freely". Persistence does not relax it, and neither does a running

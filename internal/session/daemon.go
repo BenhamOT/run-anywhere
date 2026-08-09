@@ -515,9 +515,69 @@ func (d *daemon) acceptLoop(ln net.Listener) {
 		if err != nil {
 			return // listener closed: shutting down
 		}
-		d.touch()
 		go d.handle(conn)
 	}
+}
+
+// opEntry is one socket op: its handler, and whether serving it counts as
+// activity for the idle timer.
+type opEntry struct {
+	// activity marks the ops that mean someone is working with the box —
+	// running commands, moving files, bringing it back — as opposed to
+	// merely observing it. Observation must not keep a session alive:
+	// classifying a status poll as activity hands any client that polls a
+	// keep-alive it never asked for, and classifying real work as
+	// observation shuts the box under an agent mid-task. The judgement
+	// call in the middle is the file reads: an agent reading results out
+	// of /app for 40 minutes is working, so read_file and list_files
+	// count. Pausing and walking away should not keep a box alive, so
+	// pause does not.
+	activity bool
+	handle   func(d *daemon, conn net.Conn, enc *lockedEncoder, req request)
+}
+
+// opTable is the whole dispatch: every op the daemon serves, in one place,
+// each with its idle-timer classification beside its handler so the two
+// cannot drift apart. Adding an op means deciding, here, whether it is work
+// or observation.
+var opTable = map[string]opEntry{
+	"ping":   {activity: false, handle: func(d *daemon, _ net.Conn, enc *lockedEncoder, _ request) { d.ping(enc) }},
+	"stop":   {activity: false, handle: func(d *daemon, _ net.Conn, enc *lockedEncoder, req request) { d.stopRequested(enc, req.Keep) }},
+	"pause":  {activity: false, handle: func(d *daemon, _ net.Conn, enc *lockedEncoder, _ request) { d.pause(enc) }},
+	"resume": {activity: true, handle: func(d *daemon, _ net.Conn, enc *lockedEncoder, _ request) { d.resume(enc) }},
+	"exec": {activity: true, handle: func(d *daemon, conn net.Conn, enc *lockedEncoder, req request) {
+		d.execOne(conn, enc, req.Shell)
+	}},
+	"install": {activity: true, handle: func(d *daemon, conn net.Conn, enc *lockedEncoder, req request) {
+		d.installPackages(conn, enc, req.Packages)
+	}},
+	"write_file": {activity: true, handle: func(d *daemon, _ net.Conn, enc *lockedEncoder, req request) {
+		d.writeFile(enc, req.Path, req.Data)
+	}},
+	"read_file": {activity: true, handle: func(d *daemon, _ net.Conn, enc *lockedEncoder, req request) {
+		d.readFile(enc, req.Path)
+	}},
+	"list_files": {activity: true, handle: func(d *daemon, _ net.Conn, enc *lockedEncoder, req request) {
+		d.listFiles(enc, req.Path)
+	}},
+	"start_process": {activity: true, handle: func(d *daemon, conn net.Conn, enc *lockedEncoder, req request) {
+		d.startProcess(conn, enc, req.Process, req.Shell, req.Autostart, req.ReadyPort, req.ConfirmAutostart)
+	}},
+	"stop_process": {activity: true, handle: func(d *daemon, conn net.Conn, enc *lockedEncoder, req request) {
+		d.stopProcess(conn, enc, req.Process)
+	}},
+	"restart_process": {activity: true, handle: func(d *daemon, conn net.Conn, enc *lockedEncoder, req request) {
+		d.restartProcess(conn, enc, req.Process)
+	}},
+	"edit_process": {activity: true, handle: func(d *daemon, _ net.Conn, enc *lockedEncoder, req request) {
+		d.editProcess(enc, req.Process, req.Shell, req.Autostart, req.ReadyPort, req.ConfirmAutostart)
+	}},
+	"list_processes": {activity: false, handle: func(d *daemon, _ net.Conn, enc *lockedEncoder, _ request) {
+		d.listProcesses(enc)
+	}},
+	"process_logs": {activity: false, handle: func(d *daemon, _ net.Conn, enc *lockedEncoder, req request) {
+		d.processLogs(enc, req.Process, req.Lines)
+	}},
 }
 
 func (d *daemon) handle(conn net.Conn) {
@@ -529,46 +589,32 @@ func (d *daemon) handle(conn net.Conn) {
 	}
 	enc := &lockedEncoder{enc: json.NewEncoder(conn)}
 
-	switch req.Op {
-	case "ping":
-		enc.Encode(frame{OK: true, State: d.snapshot(), Done: true})
-	case "stop":
-		// Recorded before the stop is signalled, so the shutdown that reads it
-		// cannot race the request that asked for it.
-		if req.Keep {
-			d.setKeep()
-		}
-		enc.Encode(frame{OK: true, Done: true})
-		d.stopOnce.Do(func() { close(d.stop) })
-	case "pause":
-		d.pause(enc)
-	case "resume":
-		d.resume(enc)
-	case "exec":
-		d.execOne(conn, enc, req.Shell)
-	case "install":
-		d.installPackages(conn, enc, req.Packages)
-	case "write_file":
-		d.writeFile(enc, req.Path, req.Data)
-	case "read_file":
-		d.readFile(enc, req.Path)
-	case "list_files":
-		d.listFiles(enc, req.Path)
-	case "start_process":
-		d.startProcess(conn, enc, req.Process, req.Shell, req.Autostart, req.ReadyPort, req.ConfirmAutostart)
-	case "stop_process":
-		d.stopProcess(conn, enc, req.Process)
-	case "restart_process":
-		d.restartProcess(conn, enc, req.Process)
-	case "edit_process":
-		d.editProcess(enc, req.Process, req.Shell, req.Autostart, req.ReadyPort, req.ConfirmAutostart)
-	case "list_processes":
-		d.listProcesses(enc)
-	case "process_logs":
-		d.processLogs(enc, req.Process, req.Lines)
-	default:
+	entry, ok := opTable[req.Op]
+	if !ok {
 		enc.Encode(frame{Done: true, Error: fmt.Sprintf("unknown op %q", req.Op)})
+		return
 	}
+	if entry.activity {
+		// Touched on the way in AND the way out: a long exec's whole
+		// duration is activity, not idle time.
+		d.touch()
+		defer d.touch()
+	}
+	entry.handle(d, conn, enc, req)
+}
+
+func (d *daemon) ping(enc *lockedEncoder) {
+	enc.Encode(frame{OK: true, State: d.snapshot(), Done: true})
+}
+
+func (d *daemon) stopRequested(enc *lockedEncoder, keep bool) {
+	// Recorded before the stop is signalled, so the shutdown that reads it
+	// cannot race the request that asked for it.
+	if keep {
+		d.setKeep()
+	}
+	enc.Encode(frame{OK: true, Done: true})
+	d.stopOnce.Do(func() { close(d.stop) })
 }
 
 // pause suspends the guest. It takes the exec queue so a command already in
@@ -610,7 +656,6 @@ func (d *daemon) resume(enc *lockedEncoder) {
 		d.setStatus(StatusReady)
 		fmt.Printf("[session %s] resumed\n", d.state.Spec.Name)
 	}
-	d.touch()
 	enc.Encode(frame{OK: true, State: d.snapshot(), Done: true})
 }
 
@@ -694,7 +739,6 @@ func (d *daemon) stream(conn net.Conn, enc *lockedEncoder, shell string, phase s
 		return
 	}
 	defer d.execs.release()
-	defer d.touch() // long execs shouldn't count as idle time
 
 	// A paused guest runs nothing; say so instead of blocking on a VM
 	// whose vCPUs are stopped.
@@ -808,7 +852,6 @@ func (d *daemon) startProcess(conn net.Conn, enc *lockedEncoder, name, command s
 	}
 	code, out, err := d.runGuestCommand(execCtx, launchScript(proc))
 	d.execs.release()
-	d.touch()
 	switch {
 	case err != nil:
 		enc.Encode(frame{Done: true, Exit: -1, Error: fmt.Sprintf("starting process %q: %v", name, err)})
@@ -886,7 +929,6 @@ func (d *daemon) stopProcess(conn net.Conn, enc *lockedEncoder, name string) {
 	}
 	_, out, err := d.runGuestCommand(execCtx, stopScript(name))
 	d.execs.release()
-	d.touch()
 	if err != nil {
 		enc.Encode(frame{Done: true, Exit: -1, Error: fmt.Sprintf("stopping process %q: %v%s", name, err, tailBlock(out))})
 		return
@@ -975,7 +1017,6 @@ func (d *daemon) restartProcess(conn net.Conn, enc *lockedEncoder, name string) 
 	restarted.StoppedAt = time.Time{}
 	code, out, err := d.runGuestCommand(execCtx, launchScript(restarted))
 	d.execs.release()
-	d.touch()
 	switch {
 	case err != nil:
 		enc.Encode(frame{Done: true, Exit: -1, Error: fmt.Sprintf("restarting process %q: %v", name, err)})

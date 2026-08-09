@@ -56,6 +56,11 @@ Usage:
                                      (see "runanywhere sandbox help")
   runanywhere mcp [--log-file PATH]  serve the sandbox tools over MCP (stdio)
                                      for Claude Code, Claude Desktop, et al.
+  runanywhere ui                     the human's window: a loopback-only web
+                                     UI listing every sandbox, its approved
+                                     policy, and lifecycle controls. It can
+                                     see and stop boxes but cannot exec in
+                                     them, touch their files, or start one
   runanywhere secret <subcommand>    store secrets in the OS keychain for
                                      sessions to inject by name (see
                                      "runanywhere secret help")
@@ -94,6 +99,8 @@ func main() {
 		err = cmdSandboxDaemon(ctx, os.Args[2:])
 	case "mcp":
 		err = cmdMCP(ctx, os.Args[2:])
+	case "ui":
+		err = cmdUI(ctx, os.Args[2:])
 	case "secret":
 		err = cmdSecret(ctx, os.Args[2:])
 	case "selftest":

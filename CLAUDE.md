@@ -45,7 +45,7 @@ This is the headline feature, not a footnote. A user who wanted convenience alon
 - Secrets live in the OS keychain (`runanywhere secret set` stores them there, reading the value from stdin so it never touches argv), injected as env vars at launch, scoped per-app.
 - Agent-supplied package names pass a strict character-set validator and are quoted into RunAnywhere-authored install commands — no flag smuggling, no shell syntax.
 
-## Build order and current status (updated 2026-07-30)
+## Build order and current status (updated 2026-08-09)
 
 The project is a working end-to-end agent sandbox on macOS and Linux. The per-package docs in `docs/` are the detailed source of truth — keep them current alongside this summary (the README deliberately carries no status section).
 
@@ -290,7 +290,45 @@ The project is a working end-to-end agent sandbox on macOS and Linux. The per-pa
     `--persist` is precisely the falsification of — spent the human's yes, and
     only then failed. Both surfaces now call it before rendering anything, and
     `Update` still calls it too.
-11. ⬜ Windows backend; then prebuilt per-stack base images, memory/disk
+11. ✅ The desktop UI and the approval queue (2026-08-09) — the human's
+    window, built to `docs/desktop-ui-plan.md` (now folded into
+    `docs/uiserver.md` + `docs/approval.md`). `runanywhere ui` serves a
+    loopback-only HTTP server with an embedded hand-written frontend
+    (`internal/uiserver`, `go:embed`, no JS toolchain): every sandbox
+    listed with liveness derived from the daemon's flock (`session.InfoFor`
+    — zero daemon contact, so the UI is invisible to idle timers,
+    `TestDiskRoutesNeverDial`), each box's policy shown as `Spec.Render()`
+    verbatim beside a structured breakdown, lifecycle verbs as server-side
+    jobs (202 + job id, one per session, a blocked pause publishes a
+    clock), destroy behind a server-side typed-name + digest gate, and
+    policy editing through `session.Update` with the diff and
+    `RenderUpdate` shown before a server-side recomputed `UpdateDigest`
+    applies it. Security: bearer token (0600 file under the session root,
+    header-only, constant-time), single-use expiring bootstrap URL, strict
+    Host allowlist (the DNS-rebinding defence), full CSRF gate on every
+    POST, uniform empty-404 rejection with token-before-existence, CSP
+    with no unsafe-inline, no cookies ever, loopback-only enforced at New.
+    Prerequisites landed with it: `session.ValidateName` (the name
+    alphabet as an exported filesystem guard), the preflight pair hoisted
+    to `internal/approval` (round-trip tests unchanged), and the daemon's
+    idle-timer classification as data (`opTable` — ping/list_processes/
+    process_logs/pause no longer reset idle; the file ops do).
+    The M5 half: `internal/approval/queue` — durable approval records
+    under `os.UserConfigDir()/runanywhere/approvals` (never the
+    agent-settable session root), pending→approved/denied/expired/canceled,
+    a 5-minute single-use yes consumed (digest AND byte-equal summary)
+    inside `session.Start` before the daemon spawns; `sandbox approval
+    request|status|cancel` and MCP `request_approval`/`approval_status`
+    (non-blocking by design); opt-in `approval.require_gui` in config.json
+    (a file, never env); preflight now reports
+    `approval_required`/`approval_mode` so agents learn the flow instead
+    of guessing. The digest gate that lived in the CLI and MCP separately
+    moved into `Start` — one gate, one place, `ZeroGrant()` still the
+    exemption that keeps `execute_code` a single call. And the
+    approval-screen forgery hole is closed at the source: `Spec.Validate`
+    now refuses unrenderable secret names, `SetEnv`, and `RepoDir`
+    (control/invisible characters, bidi overrides, non-clean paths).
+12. ⬜ Windows backend; then prebuilt per-stack base images, memory/disk
     caps, save/restore, real signing/notarization, Wasm tier exploration.
 
 **Removed (2026-07-23): the `runanywhere.md` manifest and the
@@ -716,6 +754,35 @@ them need a Linux kernel to be wrong.
   (`session.GuestAppDir`, mirrored by the vz backend's constant).
 - Session file ops never reach outside the workspace mount
   (symlink-escape safe, 8 MB cap).
+- The UI dials a session's socket only on explicit user action —
+  `docs/uiserver.md`'s route table (its `source: disk|daemon` column) is the
+  contract. Everything the list and detail views poll is answered from disk
+  and the daemon's flock (`session.InfoFor`), so a UI left open is invisible
+  to every idle timer; the M0c op-classification is what makes even an
+  explicit probe cost nothing. A new UI route that contacts a daemon is a
+  POST, goes in that table, and gets a reason it cannot be triggered by a
+  prefetch.
+- The loopback UI server is authenticated and origin-checked, or it is a
+  remote-destroy button — and **loopback is not a permission boundary**:
+  every uid on the machine can connect and TCP has no peer credential. The
+  bearer token is the only boundary; it lives in a header and a 0600 file,
+  never a URL, never a cookie. `New` refuses non-loopback addresses before
+  a listener exists, and there is no flag to change that.
+- The policy a UI shows is `Spec.Render()` verbatim, because a re-worded
+  rendering is a second source of truth for the approval screen — the bug
+  class the digest exists to close. Structured views may sit beside the
+  verbatim bytes, never instead of them; same rule for `RenderUpdate` on
+  the edit screen.
+- An approval record is **evidence of human presence, never proof**: the
+  agent runs as the same OS user as the queue, so any process that user
+  runs can forge a record; no software-only signature fixes that. Keep the
+  honest framing in every surface and doc; keep the queue out of the
+  session root (agent-settable), keep enforcement a config file (never
+  env, which the agent's harness controls), and keep `Consume` comparing
+  the summary bytes as well as the digest — digest equality alone re-opens
+  the makeSessionPreflight bug class. The digest gate itself lives in
+  `session.Start` — one gate, one place; do not grow a second copy in a
+  surface.
 - `execute_code` only ever runs in a zero-grant session — that is what lets
   it auto-start with no approval. It must verify this on *every* path: when
   reusing an existing `exec-<runtime>` session it re-checks
@@ -785,6 +852,7 @@ invariants change.
 ## Working conventions
 
 - Never introduce a runtime dependency (Python, Node, etc.) in RunAnywhere itself — single static Go binary, always. Runtimes exist only inside the guest, provisioned by `internal/toolchain`.
+- The UI frontend is hand-written vanilla files under `internal/uiserver/assets`, shipped via `go:embed` — no JS toolchain, no bundler, no `node_modules`, ever. The binary is the trust artifact and the JS that ships is the JS a reviewer reads; it is also what makes the no-unsafe-inline CSP possible. `innerHTML` is banned (a test greps for it); DOM is built with `createElement`/`textContent`.
 - Prefer boring, auditable dependencies; this tool asks users to trust it with code execution.
 - Judge every feature against the primary user: an agent driving the CLI/MCP surface on an operator's behalf. Ergonomics belong to the agent; approval belongs to the human. A feature that serves neither is out of scope.
 - Build with `scripts/build.sh`, not bare `go build` — the binary must be codesigned with the virtualization entitlement (`build/vz.entitlements`) or the vz backend won't start.
