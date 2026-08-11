@@ -14,124 +14,130 @@ description: >
 
 RunAnywhere boots a local Linux environment — a VM on macOS, a rootless
 container on Linux — with deny-by-default egress, no host filesystem
-access beyond a directory a human approved, and secrets injected from the
-OS keychain by name. Prefer it over the host for anything you
-would not want run unsupervised on the operator's machine — code you just
-wrote, someone else's repo, a dependency install, a server that opens a
-port.
+access except a directory that a human approved, and secrets injected
+from the OS keychain by name. Use it in place of the host for everything
+that you would not run without supervision on the operator's machine —
+code you just wrote, an other person's repo, a dependency install, a
+server that opens a port.
 
-Requires the `runanywhere` binary (https://github.com/BenhamOT/run-anywhere).
-The CLI is below; over MCP the same surface is a set of tools, named as they
-come up.
+The skill needs the `runanywhere` binary
+(https://github.com/BenhamOT/run-anywhere). The CLI is below. Over MCP,
+the same surface is a set of tools, named where they apply.
 
 ## Fast path: zero-grant work
 
-A session that asks for nothing — no repo dir, no network, no registries,
-no packages, no secrets, no capabilities, no ports, and nothing kept after
-it stops — is **zero-grant** and needs no approval. Use it for snippets,
-scratch calculations, format conversions, throwaway checks:
+A session that asks for nothing — no repo directory, no network, no
+registries, no packages, no secrets, no capabilities, no ports, and
+nothing kept after it stops — is **zero-grant** and needs no approval.
+Use it for snippets, scratch calculations, format conversions, and
+throwaway checks:
 
     runanywhere sandbox start --name scratch --runtime python3
     runanywhere sandbox exec scratch -- python3 -c 'print(40+2)'
 
 Runtimes: python3, python+uv, node, go, rust, ruby, bash. Over MCP this
-whole shape is a single `execute_code` call — pass the runtime and the
-code, get the output back, no round-trip to the human.
+full shape is one `execute_code` call — pass the runtime and the code,
+get the output back, with no round trip to the human.
 
-Nothing here reaches the network, so work needing a package or an API call
-is not zero-grant and goes through approval below.
+Nothing here reaches the network. Thus work that needs a package or an
+API call is not zero-grant, and goes through the approval flow below.
 
 ## Anything that needs access: preflight, then a human
 
 1. `runanywhere sandbox preflight [<dir | github-url>] [flags] --json` —
-   nothing boots; it returns `summary`, `digest`, `zero_grant`,
-   `approval_required`, `approval_mode` and a ready-to-run
-   `start_command`. A local dir is mounted read-write at
-   `/app`; a GitHub URL is fetched (tarball, no git) to a cache dir, and
-   the resolved dir is what approval binds to; with neither, the session
-   gets a private scratch workspace. Flags declare what the work needs:
-   - `--registries` — adds the runtime's package registries to the
-     allowlist for the whole session, so installs work at any time. The
+   nothing boots. It returns `summary`, `digest`, `zero_grant`,
+   `approval_required`, `approval_mode`, and a `start_command` that is
+   ready to run. A local directory mounts read-write at `/app`. A GitHub
+   URL is fetched (tarball, no git) to a cache directory, and the
+   approval binds to the resolved directory. With neither, the session
+   gets a private scratch workspace. The flags declare what the work
+   needs:
+   - `--registries` — adds the package registries of the runtime to the
+     allowlist for the full session, so installs work at any time. The
      firewall stays deny-by-default; the summary prints the exact hosts
-   - `--pkg NAME` (repeatable) — propose dependencies; they install at
-     boot via the runtime's package manager and ride the digest
-   - `--allow host1,host2` — egress allowlist for every command
-   - `--capability NAME` (repeatable) — a named bundle of scoped egress
-     plus the secrets its connector reads, for an agent running *inside*
-     the box. Rides the digest by name and by expansion
-   - `--persist` — keep the environment's disk when it stops, so
-     `sandbox resume` re-attaches to the same box with everything it
-     installed. For a long-lived environment, not one-off work: it leaves
-     a durable environment on the human's machine until `sandbox
-     destroy`, so it
-     rides the digest, and the disk is bound to that digest — a different
-     policy cannot re-attach to it
+   - `--pkg NAME` (repeatable) — proposes dependencies; they install at
+     boot through the package manager of the runtime, and go into the
+     digest
+   - `--allow host1,host2` — the egress allowlist for each command
+   - `--capability NAME` (repeatable) — a named set of scoped egress plus
+     the secrets that its connector reads, for an agent that runs
+     *inside* the box. It goes into the digest by name and by expansion
+   - `--persist` — keeps the disk of the environment when it stops, so
+     `sandbox resume` attaches to the same box again, with everything it
+     installed. This is for a long-lived environment, not one-off work:
+     it leaves a durable environment on the human's machine until
+     `sandbox destroy`. Thus it goes into the digest, and the disk is
+     bound to that digest — a different policy cannot attach to it
    - `--forward P`, `--secret NAME`, `--runtime NAME`, `--setenv K=V`
      (never secret values — use `--secret`), `--idle DURATION`
-2. **`approval_mode` tells you which flow this machine uses — read it,
-   never guess or probe.**
+2. **`approval_mode` tells you which flow this machine uses — read it.
+   Never guess and never probe.**
 
    **`approval_mode: digest`** (the default): show `summary` to the human
-   **verbatim** and ask for approval. Do not paraphrase away packages,
-   secrets, capabilities, or network entries; the summary is the security
-   boundary. A capability expands to hosts and secret names on the screen
-   — show that expansion, not just the name. Only after an explicit yes,
-   run the returned `start_command` (it carries `--approved=<digest>`). A
-   digest mismatch means the policy changed since review: re-preflight,
-   re-ask.
+   **exactly as returned** and ask for approval. Do not remove packages,
+   secrets, capabilities, or network entries with a paraphrase; the
+   summary is the security boundary. A capability expands to hosts and
+   secret names on the screen — show that expansion, not only the name.
+   Only after an explicit yes, run the returned `start_command` (it
+   carries `--approved=<digest>`). A digest mismatch means that the
+   policy changed after the review: do the preflight again, and ask
+   again.
 
-   **`approval_mode: gui`**: this machine requires the yes to happen in
-   the human's own RunAnywhere window, not in this conversation. Raise the
-   request and poll:
+   **`approval_mode: gui`**: this machine requires that the yes happens
+   in the human's own RunAnywhere window, not in this conversation. Raise
+   the request and poll:
 
        runanywhere sandbox approval request <same args as preflight>
        runanywhere sandbox approval status <id> --wait 2m
 
    (over MCP: `request_approval`, then poll `approval_status` — it never
-   waits, by design). Tell the human a request is waiting in their
-   RunAnywhere window (`runanywhere ui`). Once approved, run the same
-   `start_command` **promptly** — a yes is single-use and expires in
-   minutes. Raise each policy once: never re-file one that is pending, and
-   never re-raise one that was denied — the denial carries the human's
-   reason; ask them what to change instead. An expired request usually
-   means the window is not open; ask, don't loop.
+   waits, by design). Tell the human that a request waits in their
+   RunAnywhere window (`runanywhere ui`). After approval, run the same
+   `start_command` **immediately** — a yes is single-use and expires in
+   minutes. Raise each policy once: never file one that is pending a
+   second time, and never raise one that was denied again — the denial
+   carries the human's reason; ask them what to change instead. An
+   expired request usually means that the window is not open. Ask; do
+   not loop.
 
 3. Never answer an approval prompt yourself, never pipe `y`, never invent
-   a digest, and never write into the approval queue's directory. If the
-   human declines, stop.
+   a digest, and never write into the directory of the approval queue. If
+   the human declines, stop.
 
-The policy is fixed for the life of a boot, and nothing an exec does can
-widen it. When the work turns out to need something the policy does not
-allow — another host, a package in a no-registries session, a secret, a
-forwarded port — do **not** start a second session or give up: change this
-one's policy and have the human approve the change.
+The policy is fixed for the life of a boot, and nothing that an exec does
+can make it wider. When the work turns out to need something that the
+policy does not permit — an other host, a package in a no-registries
+session, a secret, a forwarded port — do **not** start a second session,
+and do not stop: change the policy of this one, and have the human
+approve the change.
 
-## Changing an existing box's policy
+## Changing the policy of a box that exists
 
     runanywhere sandbox update work --allow api.github.com --dry-run
     # show the summary, get a yes, then run the printed command
 
-`--dry-run` changes nothing and prints the diff, the resulting policy, the
-approval digest and a ready-to-run command. Over MCP: `preflight_update`
-then `sandbox_update`.
+`--dry-run` changes nothing. It prints the diff, the result policy, the
+approval digest, and a command that is ready to run. Over MCP:
+`preflight_update`, then `sandbox_update`.
 
-Three things to know, and to tell the human:
+Know these three things, and tell them to the human:
 
-- **Only what you pass changes.** Everything you leave out stays as the box
-  has it, so send just what moves. A repeatable flag replaces the list it
-  names (`--pkg=` empty means none); `--repo` moves the mounted directory.
-- **It restarts the box.** A policy only takes effect on a fresh sandbox. A
+- **Only what you pass changes.** Everything that you leave out stays as
+  the box has it, so send only what moves. A repeatable flag replaces the
+  list that it names (an empty `--pkg=` means none); `--repo` moves the
+  mounted directory.
+- **It restarts the box.** A policy only applies on a new sandbox. A
   `--persist` environment keeps its disk and its processes across the
   restart — autostart ones come back automatically, now under the new
-  policy — and a session with no disk is rebuilt, its runtime and packages
-  installed again, with the files at `/app` kept.
-- **Approval is never skipped here**, not even for a change that only takes
-  access away and not for a zero-grant session, because the box carries
+  policy. A session with no disk is built again, with its runtime and
+  packages installed again, and with the files at `/app` kept.
+- **Approval is never skipped here** — not for a change that only removes
+  access, and not for a zero-grant session, because the box carries
   everything written under the old policy into the new one. The summary
-  says so; show it verbatim like any other.
+  says so; show it exactly as returned, like each other summary.
 
-Dropping `--persist` is refused — that would delete a disk, and only
-`sandbox destroy` may.
+A drop of `--persist` is refused — that would delete a disk, and only
+`sandbox destroy` may do that.
 
 ## Working in a session
 
@@ -139,21 +145,22 @@ Dropping `--persist` is refused — that would delete a disk, and only
     runanywhere sandbox logs work                   # session transcript
     runanywhere sandbox install work <pkg…>         # needs --registries
 
-Each exec is a fresh shell in `/app`. The words after `--` are one
-command's argv, so quoting is preserved and nothing is re-split: write
-`-- python3 -c 'print(40+2)'` and it arrives intact. Shell syntax — pipes,
-`&&`, redirects, globs — means asking for a shell:
+Each exec is a new shell in `/app`. The words after `--` are one
+command's argv, so the quotes stay correct and nothing is split again:
+write `-- python3 -c 'print(40+2)'` and it arrives complete. Shell syntax
+— pipes, `&&`, redirects, globs — means asking for a shell:
 `-- sh -c 'cd /app && pytest -q | tail -5'`.
 
 Files move in and out of the workspace over MCP (`sandbox_write_file`,
-`sandbox_read_file`, `sandbox_list_files`), workspace-scoped, 8 MB cap.
-Read a failure, fix, re-exec — that loop is what a session is for.
+`sandbox_read_file`, `sandbox_list_files`), with a workspace scope and an
+8 MB limit. Read a failure, repair it, exec again — that loop is what a
+session is for.
 
 ## Anything that keeps running is a process, not an exec
 
-An exec runs a command and waits for it to end. For a dev server, a
-worker, or anything meant to stay up, do **not** wrap it in `nohup … &`
-inside an exec — use a managed process:
+An exec runs a command and waits for its end. For a dev server, a worker,
+or anything meant to stay up, do **not** put it in `nohup … &` inside an
+exec — use a managed process:
 
     runanywhere sandbox process start work web --ready-port 8000 -- npm run dev
     curl http://127.0.0.1:8000/          # via --forward
@@ -161,41 +168,42 @@ inside an exec — use a managed process:
     runanywhere sandbox process list work
     runanywhere sandbox process stop work web
 
-It gets a name, its own log inside the guest, a status the guest is
-actually asked for, and an off switch; it stays out of the session's
-command queue, so execs still work while it runs, and the session will not
-idle out while it is up. `process start` returns once the process has
-proved it stayed up — if it died immediately you get its log back instead
-of a false success. Over MCP: `start_process`, `stop_process`,
-`list_processes`, `process_logs`.
+The process gets a name, its own log inside the guest, a status that
+comes from a real question to the guest, and an off switch. It stays out
+of the command queue of the session, so execs continue to work while it
+runs, and the session will not idle out while it is up. `process start`
+returns after the process has shown that it stayed up — if it died
+immediately, you get its log back, not a false success. Over MCP:
+`start_process`, `stop_process`, `list_processes`, `process_logs`.
 
-This grants nothing new: a process runs the commands an exec could already
-run, under the policy the human approved, so it needs no new preflight.
-The one flag to ask a human about first is `--autostart`
+This grants nothing new: a process runs the commands that an exec could
+already run, under the policy that the human approved, so it needs no new
+preflight. The one flag to ask a human about first is `--autostart`
 (`autostart: true`), which runs that command again on **every boot** of a
-`--persist` environment, unattended.
+`--persist` environment, with no person present.
 
-Switching `--autostart` **on** for a `--persist` environment needs
-`--confirm-autostart` (`confirm_autostart: true`) as well — ask the human
-first, then pass it. Switching it off needs nothing, and neither does
-autostart on a session that keeps no disk.
+To turn `--autostart` **on** for a `--persist` environment also needs
+`--confirm-autostart` (`confirm_autostart: true`) — ask the human first,
+then pass it. To turn it off needs nothing, and autostart on a session
+that keeps no disk needs nothing either.
 
-Restarting a process by name (no command) keeps what it was recorded with
-— command, ready port and autostart. Leave `autostart` out when you
-restart one: sending `false` switches off a setting the human agreed to.
+A restart of a process by name (with no command) keeps what its record
+holds — the command, the ready port, and autostart. Leave `autostart` out
+when you restart one: to send `false` turns off a setting that the human
+agreed to.
 
 ### Changing what a process runs
 
     runanywhere sandbox process edit work web -- npm run dev -- --port 9000
     runanywhere sandbox process restart work web
 
-`edit` changes the record — command, `--ready-port`, `--autostart` — and
-leaves the running process alone (it is also the only way to change a
-process that is currently up; `start` refuses that). `restart` is what
-applies it, and it is also how a running server picks up **changed code**:
-a file you wrote to `/app`, or a package you just installed, is invisible
-to a process that started before it. Over MCP: `edit_process`,
-`restart_process`. Neither grants anything.
+`edit` changes the record — the command, `--ready-port`, `--autostart` —
+and does not touch the process that runs (it is also the only way to
+change a process that is up; `start` refuses that). `restart` applies the
+change, and it is also how a server that runs picks up **changed code**:
+a file that you wrote to `/app`, or a package that you just installed, is
+invisible to a process that started before it. Over MCP: `edit_process`,
+`restart_process`. Neither one grants anything.
 
 ## Lifecycle
 
@@ -205,6 +213,7 @@ to a process that started before it. Over MCP: `edit_process`,
     runanywhere sandbox stop work      # --persist parks it; otherwise removed
     runanywhere sandbox destroy work   # the only thing that deletes a disk
 
-`resume` needs no new approval — it reuses the policy already approved, and
-nothing can widen. Clean up when done: `stop` for ordinary sessions,
-`destroy` only when the human wants a durable environment gone for good.
+`resume` needs no new approval — it uses the policy that was already
+approved, and nothing can get wider. Clean up when the work is complete:
+`stop` for normal sessions, `destroy` only when the human wants a durable
+environment removed for good.

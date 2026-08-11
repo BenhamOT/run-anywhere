@@ -1,43 +1,47 @@
-# Internal package docs
+# Internal package documents
 
-One file per package under `internal/`, describing what the package does,
-its public surface, and the invariants it upholds.
+This directory contains one file for each package in `internal/`. Each
+file tells you what the package does, shows its public surface, and lists
+the invariants that the package keeps.
 
-RunAnywhere's purpose is giving AI agents a safe local sandbox to execute
-code in. Most packages serve the agent; one serves the human who approved
-what the agent runs. The agent surface:
+The purpose of RunAnywhere is to give AI agents a safe local sandbox for
+code execution. Most packages serve the agent. One package serves the
+human who approves what the agent runs.
 
-| Package | Role |
-| --- | --- |
-| [session](session.md) | Persistent sandbox sessions: spec + approval digest, daemon, socket protocol, file transfer, package installs, lifecycle, durable environments |
-| [mcpserver](mcpserver.md) | The session surface over MCP (stdio) for any MCP client, plus `execute_code` and request/tool-call logging |
-
-The human surface:
+These packages make the agent surface:
 
 | Package | Role |
 | --- | --- |
-| [uiserver](uiserver.md) | `runanywhere ui`: a loopback-only web UI listing every sandbox, its approved policy, lifecycle controls, policy editing, and the approval queue — sees and stops boxes, never execs in them |
-| [approval](approval.md) | The preflight/update rendering pair shared by CLI, MCP, and UI, plus the approval queue (`approval/queue`) and the opt-in GUI-approval gate |
+| [session](session.md) | Persistent sandbox sessions: the spec and the approval digest, the daemon, the socket protocol, file transfer, package installs, the lifecycle, and durable environments |
+| [mcpserver](mcpserver.md) | The session surface over MCP (stdio) for each MCP client, plus `execute_code` and the log of requests and tool calls |
 
-What sessions are built from:
+This package makes the human surface:
 
 | Package | Role |
 | --- | --- |
-| [fetch](fetch.md) | GitHub URL → local repo dir (tarball, no git) |
-| [toolchain](toolchain.md) | Runtime provisioning (python3, node, go, rust, ruby, bash, python+uv) and package-manager installs |
-| [capability](capability.md) | Named agent capabilities (email-gmail, llm-anthropic): scoped egress + secrets an agent-in-a-box is granted |
-| [egress](egress.md) | The egress policy language (hostname patterns, matching, merging) and the registry/provisioning host tables |
-| [secrets](secrets.md) | Per-app secret storage in the OS keychain |
-| [sandbox](sandbox.md) | The isolation-backend interface every platform implements |
+| [uiserver](uiserver.md) | `runanywhere ui`: a web UI on the loopback interface only. It shows each sandbox, its approved policy, the lifecycle controls, the policy editor, and the approval queue. It can see and stop boxes. It cannot run commands in them |
+| [approval](approval.md) | The preflight and update render functions that the CLI, MCP, and UI share, plus the approval queue (`approval/queue`) and the optional GUI-approval gate |
+
+These packages are the parts that make a session:
+
+| Package | Role |
+| --- | --- |
+| [fetch](fetch.md) | Changes a GitHub URL into a local repo directory (tarball download, no git) |
+| [toolchain](toolchain.md) | Provisions the runtimes (python3, node, go, rust, ruby, bash, python+uv) and makes the package-manager install commands |
+| [capability](capability.md) | Named agent capabilities (email-gmail, llm-anthropic): the scoped egress hosts and the secret names that an agent-in-a-box gets |
+| [egress](egress.md) | The egress policy language (hostname patterns, match rules, merge rules) and the host tables for registries and provisioning |
+| [secrets](secrets.md) | Secret storage in the OS keychain, with one scope for each app |
+| [sandbox](sandbox.md) | The isolation-backend interface that each platform implements |
 | [sandbox/vz](sandbox-vz.md) | The macOS backend: a Linux VM on Virtualization.framework |
-| [sandbox/linuxns](sandbox-linuxns.md) | The Linux backend: a rootless container of kernel namespaces, with egress through a host-side name-aware proxy |
-| [sandbox/sandboxtest](sandbox-sandboxtest.md) | In-memory fake backend for tests |
+| [sandbox/linuxns](sandbox-linuxns.md) | The Linux backend: a rootless container of kernel namespaces. Egress goes through a host-side proxy that checks each hostname |
+| [sandbox/sandboxtest](sandbox-sandboxtest.md) | A fake backend in memory, for tests |
 
-`cmd/runanywhere` wires these together; it holds only CLI concerns
-(argument parsing, prompts, exit codes).
+`cmd/runanywhere` connects these packages. It holds only the CLI
+concerns: argument parsing, prompts, and exit codes.
 
 ## Direction
 
-See CLAUDE.md's build order and known gaps for what is shipped and what is
-next. The deeper work beyond the shipped `internal/capability` slice is
-per-API egress scoping and capability scope enforcement.
+See the build order and the known gaps in CLAUDE.md for the work that is
+complete and the work that comes next. The work that comes after the
+`internal/capability` slice is egress scope for each API and the
+enforcement of capability scopes.

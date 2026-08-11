@@ -1,21 +1,24 @@
 # internal/capability — named agent capabilities
 
-A capability is a **named bundle of grants** an agent running *inside* a box
-can be given: a scoped egress allowlist plus the secret names its connector
-reads. `email-gmail` means "reach the Gmail API, read `GMAIL_OAUTH_TOKEN`, and
-(by contract) draft but never send"; `llm-anthropic` means "reach
-`api.anthropic.com`, read `ANTHROPIC_API_KEY`".
+A capability is a **named set of grants** for an agent that runs *inside*
+a box. The set contains a scoped egress allowlist plus the secret names
+that the connector reads. `email-gmail` means: reach the Gmail API, read
+`GMAIL_OAUTH_TOKEN`, and (by contract) make drafts but never send.
+`llm-anthropic` means: reach `api.anthropic.com` and read
+`ANTHROPIC_API_KEY`.
 
-This is the surface behind RunAnywhere's pivot from "a code sandbox coding
-agents send code into" to "an isolated environment an agent runs *in*, scoped
-to a job" (Docker Desktop for agents). RunAnywhere stays keyless and makes no
-LLM call — the agent does its own reasoning inside the box; a capability just
-declares, legibly and approvably, what that box can touch.
+This surface is the base of RunAnywhere's change of direction: from "a
+code sandbox that coding agents send code into" to "an isolated
+environment that an agent runs *in*, scoped to a job" (Docker Desktop for
+agents). RunAnywhere keeps no keys and makes no LLM call. The agent does
+its own reasoning inside the box. A capability only declares, in a clear
+and approvable form, what that box can touch.
 
 ## Model
 
-The package is a data registry with validators and **no side effects**, the
-same shape as `internal/toolchain`. It never reaches a backend directly.
+The package is a data registry with validators and **no side effects**.
+It has the same shape as `internal/toolchain`. It never touches a backend
+directly.
 
 ```go
 type Capability struct {
@@ -33,36 +36,40 @@ Validate(names []string) error      // alphabet + known; actionable errors
 Expand(names)  (hosts, secretNames []string)  // union, sorted, deduped
 ```
 
-A capability is a **preset over grants the session `Spec` already has**, not a
-new enforcement primitive. `Expand` turns a capability list into the union of
-hosts and secret names; `session.Spec.EffectiveHosts` / `EffectiveSecretNames`
-fold that into the policy the deny-by-default firewall and keychain injection
-already enforce. Adding a capability is a registry edit; nothing downstream
-grows a new hole.
+A capability is a **preset over grants that the session `Spec` already
+has**. It is not a new enforcement primitive. `Expand` changes a
+capability list into the union of hosts and secret names.
+`session.Spec.EffectiveHosts` and `EffectiveSecretNames` fold that union
+into the policy that the deny-by-default firewall and the keychain
+injection already enforce. To add a capability, you edit the registry.
+No downstream component gets a new hole.
 
 ## Invariants
 
 - **A capability is a grant.** A spec that names one is never zero-grant
-  (`Spec.ZeroGrant` checks `Capabilities`), so `execute_code`'s no-approval
-  auto-start can never acquire one, and every capability rides the approval
-  summary (`Spec.Render`) and the digest (`Spec.Digest` folds both the names
-  and their expanded hosts/secrets — so editing what `email-gmail` grants
-  changes the digest and forces re-approval).
+  (`Spec.ZeroGrant` examines `Capabilities`). Thus the no-approval
+  auto-start of `execute_code` can never get one. Each capability goes on
+  the approval summary (`Spec.Render`) and into the digest. `Spec.Digest`
+  folds in the names AND the expanded hosts and secrets. Thus a change to
+  what `email-gmail` grants changes the digest and causes a new approval.
 - **Only the union reaches enforcement.** Capability hosts flow through
-  `EffectiveHosts` into `sandbox.Spec.Network.AllowHosts`; capability secrets
-  flow through `EffectiveSecretNames` into resolution and the daemon's env
-  injection. There is no capability-specific backend path.
-- **Names are validated before use.** `Expand` silently skips unknown names
-  (callers `Validate` first), so a typo fails at spec-build time with a listed
-  set of supported names, never as a silent partial grant.
+  `EffectiveHosts` into `sandbox.Spec.Network.AllowHosts`. Capability
+  secrets flow through `EffectiveSecretNames` into resolution and the
+  daemon's environment injection. There is no backend path that is
+  special to capabilities.
+- **Names get validation before use.** `Expand` skips unknown names
+  without a message, because callers run `Validate` first. Thus an error
+  in a name fails when the spec is built, with a list of the supported
+  names. It never becomes a silent partial grant.
 
-## What it does NOT do yet (see the pivot roadmap)
+## Functions that are NOT built yet (see the roadmap)
 
-- **Scope enforcement.** `Scopes` (e.g. "never sends") are declared and
-  approved but kept by the connector, not enforced at the egress layer — that
-  needs host:port/SNI-granular egress (a foundations item).
-- **Connector provisioning.** A capability today contributes hosts + secrets
-  only; a capability that needs a pre-baked tool in the guest would compose
-  with runtime `Setup` or base-image baking (not built).
-- **Data-driven registry / versioning.** The set is Go code; a manifest with
-  per-capability versions is future work.
+- **Scope enforcement.** The `Scopes` (for example "never sends") are
+  declared and approved, but the connector keeps them. The egress layer
+  does not enforce them. That needs egress control at the level of
+  host:port or SNI (a foundations item).
+- **Connector provisioning.** Today a capability gives hosts and secrets
+  only. A capability that needs a tool in the guest would use the runtime
+  `Setup` or a prepared base image (not built).
+- **Data-driven registry and versions.** The set is Go code. A manifest
+  with a version for each capability is future work.

@@ -1,197 +1,206 @@
 # internal/sandbox/vz — the macOS backend
 
-A lightweight Linux VM on Apple Virtualization.framework, assembled from
-machinery bundled into the binary so the user installs nothing (the
-project's hard constraint). This is the only real backend so far;
-`runanywhere selftest` is its end-to-end acceptance test.
+This backend is a light Linux VM on Apple Virtualization.framework. All
+its machinery is in the binary, so the user installs nothing (the hard
+constraint of the project). `runanywhere selftest` is its end-to-end
+acceptance test.
 
 ## Boot sequence
 
-1. **Base image** (image.go) — a stock Ubuntu cloud image is downloaded
-   once (~600 MB, cached) and converted qcow2 → raw in pure Go using
-   Lima's qcow2 reader.
-2. **Per-instance disk** (clonefile_darwin.go) — an APFS copy-on-write
-   clone of the base image, so instances are cheap and isolated.
+1. **Base image** (image.go) — the backend downloads a stock Ubuntu cloud
+   image once (about 600 MB, kept in the cache) and converts it from
+   qcow2 to raw in pure Go, with Lima's qcow2 reader.
+2. **Disk for each instance** (clonefile_darwin.go) — an APFS
+   copy-on-write clone of the base image, so instances are cheap and
+   isolated.
 3. **cloud-init** (cloudinit.go) — a NoCloud seed ISO creates a user
-   (host UID, ephemeral SSH key) and mounts the repo + data dirs via
-   virtio-fs. The repo is always at `/app` (`session.GuestAppDir`);
-   data dirs mount over it.
-4. **Boot** (vm_darwin.go / vz_darwin.go) — EFI boot with virtio
-   disk/net/fs and NAT networking; the guest IP is discovered from
-   macOS's DHCP lease table by MAC address (leases.go).
-5. **Exec + port forwarding** (sshutil.go) — ride an SSH connection to
-   the guest, the same model Lima uses. `dialGuest` re-reads the lease
-   table between connection attempts rather than resolving once, so a
-   guest that lands on a new address is followed instead of stranding the
-   boot on a stale one.
+   (host UID, ephemeral SSH key) and mounts the repo and the data
+   directories through virtio-fs. The repo is always at `/app`
+   (`session.GuestAppDir`). Data directories mount over it.
+4. **Boot** (vm_darwin.go / vz_darwin.go) — EFI boot with virtio disk,
+   net, and fs, and NAT networking. The backend finds the guest IP in the
+   DHCP lease table of macOS, by MAC address (leases.go).
+5. **Exec and port forwarding** (sshutil.go) — these ride an SSH
+   connection to the guest, the same model that Lima uses. `dialGuest`
+   reads the lease table again between connection attempts; it does not
+   resolve once. Thus it follows a guest that gets a new address, and the
+   boot does not stop on an old one.
 
 ## The exec path (sshutil.go)
 
-Two things about running a command in the guest are load-bearing, because
-both were wrong in ways that broke "start the dev server, then curl it".
+Two facts about a command in the guest carry load, because both were
+wrong in ways that broke "start the dev server, then curl it".
 
-**A command is finished when the guest says its exit status is.**
-`runGuest` drives the SSH channel directly rather than using
-`ssh.Session.Wait`, which returns only once the stdout/stderr copies have
-also finished — and those end at channel EOF, which the guest sends only
-when the *last holder of the channel's pipes* lets go. A backgrounded
-process that inherited them (a dev server; anything under `uv run`, whose
-wrapper shell stays blocked in `wait()`) therefore decided when the
-foreground command had "finished", and an exec that never returned held the
-session's whole exec queue for as long as that process lived. Now the exit
-status ends the command; output still in flight gets a drain that restarts
-on every write and gives up after `outputDrainGrace` (500 ms) of silence,
-after which the writers are detached so nothing can write to a caller that
-has already been told the command ended.
+**A command is complete when the guest gives its exit status.**
+`runGuest` drives the SSH channel directly. It does not use
+`ssh.Session.Wait`, which returns only after the stdout and stderr copies
+also end — and those end at channel EOF, which the guest sends only when
+the *last holder of the channel's pipes* releases them. A background
+process that got those pipes (a dev server; anything under `uv run`,
+whose wrapper shell stays blocked in `wait()`) thus decided when the
+foreground command was "complete". An exec that never returned held the
+full exec queue of the session for as long as that process lived. Now the
+exit status ends the command. Output still in flight gets a drain: the
+drain timer restarts on each write and stops after `outputDrainGrace`
+(500 ms) of silence. After that, the code detaches the writers, so
+nothing can write to a caller that already heard that the command ended.
 
-**Each exec runs in a session of its own.** `buildScript` wraps the
-caller's command line in `setsid -w` and has it record its session leader's
-pid under `/tmp/runanywhere-exec/`. `-w` keeps the exit status meaningful
-(setsid waits and exits with the payload's status). The pid file is what a
-cancelled exec is reaped with: sshd signals only the process it forked, so
-before this a cancelled exec left an orphaned `bash → uv → server` tree
-behind every time — harmless for an ephemeral VM, cumulative in a
-`--persist` box an agent lives in for weeks. On cancel the backend sends
-SIGKILL on the channel and then kills the recorded session
-(`kill -KILL -<sid>`, `pkill -s`), guarded by a check that the pid is still
-a session leader so a recycled pid cannot be hit by mistake. A guest
-without `setsid` still runs the command; only the reaping is lost.
+**Each exec runs in its own session.** `buildScript` puts the caller's
+command line under `setsid -w`, and makes it record the pid of its
+session leader under `/tmp/runanywhere-exec/`. `-w` keeps the exit status
+correct (setsid waits and exits with the status of its payload). The pid
+file is what the backend uses to reap a canceled exec: sshd signals only
+the process that it forked, so before this change a canceled exec always
+kept an orphan `bash → uv → server` tree alive. That is harmless in an
+ephemeral VM, but it collects in a `--persist` box that an agent uses for
+weeks. On cancel, the backend sends SIGKILL on the channel and then kills
+the recorded session (`kill -KILL -<sid>`, `pkill -s`). A check that the
+pid is still a session leader protects a recycled pid from a hit by
+mistake. A guest without `setsid` still runs the command; only the reap
+step is lost.
 
-`Exec` is safe to call concurrently — the session daemon deliberately runs
-its process-liveness probes and log tails alongside the command in its
-queue — so the one-way firewall latch is taken under a mutex.
+`Exec` is safe for parallel calls — the session daemon runs its
+process-liveness probes and log tails next to the command in its queue —
+so the one-way firewall latch is taken under a mutex.
 
 ## Persistent instances (`Spec.StateDir`)
 
-A spec that names a `StateDir` owns that directory: the instance is built
-into it once and re-attached to it on every boot after, and `Close` stops
-the VM without deleting anything. Without one, everything above stays
-exactly as it was — a throwaway dir under the cache that `Close` removes.
+A spec that names a `StateDir` owns that directory. The backend builds
+the instance into it once, and attaches to it again on each boot after
+that. `Close` stops the VM and deletes nothing. Without a `StateDir`,
+everything above stays as it was: a throwaway directory under the cache
+that `Close` removes.
 
 The directory holds `disk.img`, `seed.iso`, `efistore.nvram`,
-`console.log`, plus two files only a durable instance needs:
+`console.log`, plus two files that only a durable instance needs:
 
 - `meta.json` (instance_state.go) — the guest's **durable identity**:
-  hostname, cloud-init instance-id, MAC, and the share set its fstab was
-  written for. cloud-init runs its per-instance modules once, keyed on
-  instance-id, so the user, `authorized_keys` and the virtio-fs entries in
-  `/etc/fstab` are baked into the disk on the first boot and never
-  revisited. Re-attach has to reproduce that identity rather than generate
-  a new one — including the mount set, which is compared and refused on a
-  mismatch instead of booting a VM whose `/app` silently isn't there.
-- `id_ed25519` (0600) — the key that reaches the guest. Because
-  `authorized_keys` is baked into the disk and cloud-init will not rewrite
-  it, a durable box is only reachable again if the private key survives
-  with it. It sits beside the disk it unlocks, under the user's own cache
-  dir: anyone who can read it can already read the guest filesystem next
-  to it. Session secret **values** are unaffected — they still never touch
-  disk.
+  hostname, cloud-init instance-id, MAC, and the share set that its fstab
+  was written for. cloud-init runs its per-instance modules once, keyed
+  on the instance-id. Thus the user, `authorized_keys`, and the virtio-fs
+  entries in `/etc/fstab` go into the disk on the first boot, and
+  cloud-init never touches them again. A re-attach must supply that same
+  identity, and must not make a new one. This includes the mount set: the
+  backend compares it and refuses a mismatch, and does not boot a VM
+  whose `/app` is silently absent.
+- `id_ed25519` (0600) — the key that reaches the guest. The
+  `authorized_keys` file is in the disk, and cloud-init will not write it
+  again, so a durable box is only reachable again if the private key
+  survives with it. The key sits next to the disk that it unlocks, under
+  the user's own cache directory: a person who can read it can already
+  read the guest filesystem next to it. Session secret **values** are not
+  affected — they still never touch a disk.
 
 **Hostname and MAC persist together.** macOS keeps old entries in
-`dhcpd_leases`, and `lookupLeaseIP` falls back to matching on hostname; a
-re-attach with a stable hostname but a fresh MAC would match the previous
-boot's dead lease. Keeping both makes the old entry the same client's,
-which bootpd then re-leases (verified: `selftest` re-attaches to the same
-address).
+`dhcpd_leases`, and `lookupLeaseIP` also matches on the hostname as a
+fallback. A re-attach with a stable hostname but a new MAC would match
+the dead lease of the previous boot. When both persist, the old entry
+belongs to the same client, and bootpd gives the same lease again
+(verified: `selftest` attaches again at the same address).
 
-`Close` runs `sync` in the guest before the polite-ACPI stop, since the
-disk is about to outlive the process. `Pause`/`Resume` map to
-Virtualization.framework's own — vCPUs suspended, memory kept — so resume
-needs no reboot.
+`Close` runs `sync` in the guest before the polite ACPI stop, because the
+disk will outlive the process. `Pause`/`Resume` map to the functions of
+Virtualization.framework itself — the vCPUs stop, the memory stays — so a
+resume needs no reboot.
 
-### Pausing without losing the connection
+### A pause that does not lose the connection
 
-The instance holds exactly one SSH connection, and every exec, liveness
-probe and forwarded port rides it. A pause used to be assumed harmless to
-it ("neither end sends anything while the guest is frozen"), which is true
-only while nothing touches the box — and a **forwarded port is reachable
-from outside the whole time the guest is stopped**. A browser tab left open
-on `localhost:8080` is enough. Tunnelling such a connection writes into a
-guest that cannot acknowledge anything; the host retransmits, gives up
-after a couple of minutes, and the connection every other part of the
-session depends on is gone. Because the host listener stays open, the
-symptom is a port that accepts and instantly resets — a broken server, not
-a broken tunnel — and nothing recovered on its own, since `dialGuest` ran
-once at boot and never again.
+The instance holds exactly one SSH connection, and each exec, liveness
+probe, and forwarded port rides it. The code used to assume that a pause
+could not hurt it ("no end sends anything while the guest is frozen").
+That is true only while nothing touches the box — and a **forwarded port
+stays reachable from outside for the full time that the guest is
+stopped**. One browser tab left open on `localhost:8080` is sufficient. A
+connection tunneled then writes into a guest that cannot acknowledge
+anything. The host sends again, stops after about two minutes, and the
+connection that each other part of the session rides is gone. The host
+listener stays open, so the symptom is a port that accepts and then
+resets immediately — it reads as a broken server, not a broken tunnel —
+and nothing recovered by itself, because `dialGuest` ran once at boot and
+never again.
 
-Two halves fix it, and both are needed:
+The repair has two halves, and both are necessary:
 
 - **`Pause` closes a gate before the vCPUs stop** (`instance.forwardSSH`).
-  A forwarder asks for the connection per accepted connection instead of
-  capturing one, and while paused it is refused. The listener deliberately
-  stays open: closing it would surrender the host address to whatever grabs
-  the port next, and the address a caller was handed has to survive the
-  pause. A caller therefore sees a fast refusal rather than a hang.
-- **`Resume` re-dials if the connection did not survive** (`reconnect`).
-  It probes the old one first (`true`, 5s) and keeps it when it answers;
-  otherwise it dials again with the instance's stored signer. Nothing
-  inside the guest is re-created — it never rebooted, so the firewall
-  latch, the toolchain and every managed process are exactly as they were.
+  A forwarder asks for the connection once for each accepted connection;
+  it does not capture one. While the box is paused, the request is
+  refused. The listener stays open, and this is intentional: a closed
+  listener would give the host address to the next program that takes the
+  port, and the address that a caller got must survive the pause. A
+  caller thus sees a fast refusal, not a hang.
+- **`Resume` dials again if the connection did not survive**
+  (`reconnect`). It probes the old connection first (`true`, 5 s) and
+  keeps it when it answers. If not, it dials again with the stored signer
+  of the instance. It makes nothing inside the guest again — the guest
+  never rebooted, so the firewall latch, the toolchain, and each managed
+  process are exactly as they were.
 
-`selftest`'s persistence case does the whole sequence on a real VM:
+The persistence case of `selftest` does the full sequence on a real VM:
 server in the guest, forward, pause, connect through the forward, resume,
 and serve again on the same address.
 
-**Checkpointing to disk** (`SaveMachineStateToPath`) is not implemented.
-A persistent instance logs Apple's own
-`ValidateSaveRestoreSupport` answer once at boot, so the question is
-settled by what the host reports rather than by assumption — as of
-macOS 15.6 / arm64 it answers **yes** even with the virtio-fs share
-attached, so this is an open opportunity, not a blocked path.
+**Checkpoint to disk** (`SaveMachineStateToPath`) is not implemented. A
+persistent instance writes Apple's own `ValidateSaveRestoreSupport`
+answer to the log once at boot, so what the host reports decides the
+question, not an assumption. As of macOS 15.6 / arm64 the answer is
+**yes**, also with the virtio-fs share attached. Thus this is an open
+opportunity, not a blocked path.
 
 ## Egress enforcement (firewall.go)
 
-When execution transitions from install (registry access) to run, the
-On the first `PhaseRun` command the backend applies a deny-by-default
+On the first `PhaseRun` command, the backend applies a deny-by-default
 nftables policy inside the guest, built from
-`NetworkPolicy.EgressFor(PhaseRun)` (see [sandbox](sandbox.md)): loopback,
-established flows, `tcp sport 22` so the SSH control channel survives the
-drop, DNS to the NAT gateway, and the resolved IPs of the policy's allowed
-hostnames. The lockdown is one-way — nothing lifts it for the life of the
-instance — and keying it on the phase rather than a registry flag is what
-makes it fire in every session.
+`NetworkPolicy.EgressFor(PhaseRun)` (see [sandbox](sandbox.md)). The
+policy permits: loopback, established flows, `tcp sport 22` so that the
+SSH control channel survives the drop, DNS to the NAT gateway, and the
+resolved IPs of the allowed hostnames of the policy. The lockdown goes
+one way — nothing lifts it for the life of the instance. The key is the
+phase, not a registry flag, and that is what makes the lockdown apply in
+each session.
 
-The renderer **refuses** wildcard patterns rather than skipping them: it
+The renderer **refuses** wildcard patterns; it does not skip them. It
 pins resolved addresses and cannot express "any single label under
-example.com", and a line that reads as a grant on the approval screen
-while enforcing nothing is worse than a session that fails to start.
+example.com". A line that shows as a grant on the approval screen, but
+that enforces nothing, is worse than a session that does not start.
 
-Known limitations (also in `CLAUDE.md`'s known-gaps list):
+Known limitations (also in the known-gaps list of `CLAUDE.md`):
 
-- **The provision phase is not firewalled at all.** No ruleset is applied
-  until the first `PhaseRun` command, so toolchain setup and boot-time
-  package installs run with unrestricted egress — `EgressFor(PhaseProvision)`
-  and `ProvisionHosts` are computed and currently discarded. `selftest`
-  asserts this present-day behaviour.
-- Allowed hostnames are pinned to IPs at apply time, so CDN rotation
-  mid-run gets blocked; IPv4-only (`getent ahostsv4` / `ip daddr`).
+- **The provision phase has no firewall at all.** No ruleset applies
+  before the first `PhaseRun` command, so toolchain setup and boot-time
+  package installs run with no egress limit. The code computes
+  `EgressFor(PhaseProvision)` and `ProvisionHosts` and then discards
+  them. `selftest` makes assertions on this current behavior.
+- The backend pins allowed hostnames to IPs at apply time, so CDN
+  rotation in the middle of a run gets blocked. IPv4 only
+  (`getent ahostsv4` / `ip daddr`).
 - Open DNS to the gateway is a covert-channel risk.
-- `ip daddr accept` is IP-granular, so it over-approves co-hosted domains
-  and every port on an allowed address.
-- nftables rules live in guest memory, so a persistent environment
-  re-applies its run policy on the first `PhaseRun` command of every boot
-  — correct, but it means a resume re-enters the unfirewalled provision
-  phase above each time rather than only once.
+- `ip daddr accept` operates at the IP level, so it approves too much:
+  other domains on the same address, and each port on an allowed address.
+- The nftables rules live in guest memory. Thus a persistent environment
+  applies its run policy again on the first `PhaseRun` command of each
+  boot. That is correct, but it means that a resume enters the provision
+  phase with no firewall each time, not only once.
 
-## Build & platform notes
+## Build and platform notes
 
-- Files are split with `//go:build darwin` plus stubs (vz_stub.go,
-  clonefile_other.go) so the package **compiles on every platform**;
-  only darwin gets a working backend.
-- The binary must be codesigned with the virtualization entitlement
-  (`build/vz.entitlements`) — build with `scripts/build.sh`, never bare
-  `go build`, or `Available` fails at startup.
+- The files are split with `//go:build darwin` plus stubs (vz_stub.go,
+  clonefile_other.go), so the package **compiles on each platform**. Only
+  darwin gets a backend that operates.
+- The binary must have a codesign with the virtualization entitlement
+  (`build/vz.entitlements`). Build with `scripts/build.sh`, never with
+  bare `go build`, or `Available` fails at start.
 
 ## Debugging
 
-- `RUNANYWHERE_DEBUG_KEEP=1 runanywhere sandbox start …` keeps each
-  instance's state dir (console log, disk, and an SSH key written as
-  `debug_id`) after teardown instead of deleting it.
-- `runanywhere debugvm <dir>` (hidden command) boots a sandbox around a local
-  dir and executes stdin lines in it one at a time; a line
-  `:firewall host1,host2` applies the egress policy the way the run phase
-  would.
-- Guest processes rarely die with spurious SIGILL/EIO under heavy IO (the
-  disk attachment pins cached+fsync modes and the firewall apply retries).
-  If an install step fails with "exited without exit status", re-run — and
-  capture the console log with `RUNANYWHERE_DEBUG_KEEP` if it recurs.
+- `RUNANYWHERE_DEBUG_KEEP=1 runanywhere sandbox start …` keeps the state
+  directory of each instance (console log, disk, and an SSH key written
+  as `debug_id`) after teardown. It does not delete it.
+- `runanywhere debugvm <dir>` (a hidden command) boots a sandbox around a
+  local directory and runs stdin lines in it, one at a time. The line
+  `:firewall host1,host2` applies the egress policy in the same way as
+  the run phase.
+- Guest processes rarely die with incorrect SIGILL/EIO under heavy IO
+  (the disk attachment pins the cached and fsync modes, and the firewall
+  apply tries again). If an install step fails with "exited without exit
+  status", run it again — and record the console log with
+  `RUNANYWHERE_DEBUG_KEEP` if it occurs again.

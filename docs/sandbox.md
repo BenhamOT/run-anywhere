@@ -1,111 +1,121 @@
 # internal/sandbox — the isolation-backend interface
 
-Defines the seam every platform's isolation layer implements: a macOS VM
-and a rootless Linux container today, Windows next, a Wasm tier someday.
-The session layer never talks to a hypervisor directly — keeping this seam
-narrow is what lets backends slot in without a rewrite.
+This package defines the seam that each platform's isolation layer
+implements: a macOS VM and a rootless Linux container today, Windows
+next, possibly a Wasm tier later. The session layer never speaks to a
+hypervisor directly. The seam is narrow, and that is what lets a new
+backend go in without a rewrite.
 
-The two shipped backends are built from completely different primitives —
-a VM with an in-guest firewall, and namespaces with a host-side proxy —
-which is the seam's real test. Everything above it is unchanged by which
-one is running.
+The two backends use fully different primitives — a VM with a firewall in
+the guest, and namespaces with a proxy on the host. That is the real test
+of the seam. The layers above it do not change with the backend.
 
 ## The interface
 
-- `Backend` — `Name()`, `Available(ctx)` (descriptive error when the
-  host can't run it), `Create(ctx, Spec) (Instance, error)`.
-- `Instance` — one running sandbox holding one app:
-  - `Exec(ctx, Command) (exitCode, error)` — run a shell command at the
-    app workdir, output streamed to the command's writers;
-  - `ForwardPort(ctx, guestPort) (hostAddr, error)`;
-  - `Pause(ctx)` / `Resume(ctx)` — suspend and restart the sandbox
-    without tearing it down. Callers must not have a command in flight;
-    resuming a running sandbox is a no-op, so a caller that lost track of
-    the state can always call it.
-  - `Close(ctx)` — tear down; mounted data dirs live on the host and
-    survive, so does a `StateDir` if the spec named one, and everything
-    else is discarded.
+- `Backend` — `Name()`, `Available(ctx)` (gives a clear error when the
+  host cannot run it), `Create(ctx, Spec) (Instance, error)`.
+- `Instance` — one sandbox that runs and holds one app:
+  - `Exec(ctx, Command) (exitCode, error)` — runs a shell command in the
+    app work directory. Output streams to the writers of the command.
+  - `ForwardPort(ctx, guestPort) (hostAddr, error)`.
+  - `Pause(ctx)` / `Resume(ctx)` — stops and restarts the sandbox
+    without teardown. The caller must not have a command in flight. A
+    resume of a sandbox that runs is a no-op, so a caller that lost the
+    state can always call it.
+  - `Close(ctx)` — teardown. Mounted data directories are on the host
+    and stay. A `StateDir` stays if the spec named one. The backend
+    discards everything else.
 
 ## Spec — what an app gets
 
-`Spec` is derived entirely from the human-approved session spec;
-**backends must never widen it**. Fields: `AppName`, `RepoDir` (mounted
-as the working directory), `DataMounts` (the only other writable host
-paths), `Env` (injected at exec time, includes secrets, passed literally,
-never written to disk by the backend), `ExpandEnv` (like Env but
-shell-expanded in the guest — never secrets), `StateDir`, and `Network`.
+`Spec` comes fully from the session spec that the human approved.
+**Backends must never make it wider.** The fields:
 
-`StateDir` is how persistence reaches a backend: a caller-owned directory
-where the instance's durable state lives. Non-empty means `Create`
-re-attaches to whatever instance is already there instead of building a
-fresh one, and `Close` leaves the directory behind; empty is the
-ephemeral default. It is a **location, not a grant** — it says where the
-instance lives, never what it may touch, and backends must read no policy
-out of it. The session layer sets it only for an approved `Persist`
-session, and points it at `<session dir>/vm`.
+- `AppName`.
+- `RepoDir` — mounted as the working directory.
+- `DataMounts` — the only other host paths with write access.
+- `Env` — injected at exec time. It includes secrets. The backend passes
+  it as given and never writes it to disk.
+- `ExpandEnv` — like `Env`, but the guest shell expands it. Never
+  secrets.
+- `StateDir`.
+- `Network`.
+
+`StateDir` is how persistence reaches a backend: a directory, owned by
+the caller, that holds the durable state of the instance. When it is not
+empty, `Create` attaches to the instance that is already there, and does
+not build a new one; `Close` keeps the directory. When it is empty, the
+instance is ephemeral. It is a **location, not a grant**: it says where
+the instance lives, never what the instance may touch. Backends must read
+no policy out of it. The session layer sets it only for an approved
+`Persist` session, and points it at `<session dir>/vm`.
 
 ## NetworkPolicy and Phase — who may reach what, and when
 
-`NetworkPolicy` is deny-by-default egress, and it is deliberately
-self-sufficient: between its fields and a `Command`'s `Phase`, a backend
-has everything it needs to pick the right allowlist and no reason to
-invent a host of its own. That is what makes "backends never widen the
-spec" mechanical rather than a convention.
+`NetworkPolicy` is deny-by-default egress, and it is complete on its own.
+With its fields and the `Phase` of a `Command`, a backend has everything
+that it needs to select the correct allowlist, and no reason to add a
+host of its own. That is what makes "backends never make the spec wider"
+a mechanical fact, not an agreement.
 
-- `AllowHosts` — the approved runtime allowlist, already canonical (see
-  [egress](egress.md)). May contain single-label wildcards; the vz
-  backend refuses those rather than silently ignoring them, while the
-  linuxns backend matches names per connection and can enforce them.
+- `AllowHosts` — the approved run-time allowlist, already canonical (see
+  [egress](egress.md)). It can contain single-label wildcards. The vz
+  backend refuses those; it does not ignore them without a message. The
+  linuxns backend matches names for each connection and can enforce them.
 - `AllowRegistries` — the human approved package-registry egress for the
-  whole session, so `RegistryHosts` apply to user commands too.
+  full session, so `RegistryHosts` apply to user commands too.
 - `RegistryHosts` — the *expansion* of that grant (pypi.org and
   files.pythonhosted.org for pip, and so on). The session layer computes
-  it so a backend never has to guess which registry a runtime uses.
-- `ProvisionHosts` — what RunAnywhere's own toolchain setup reaches (apt
-  mirrors, the uv installer). Provision phase only, never user code.
+  it, so a backend never has to guess which registry a runtime uses.
+- `ProvisionHosts` — the hosts that RunAnywhere's own toolchain setup
+  reaches (apt mirrors, the uv installer). Provision phase only, never
+  user code.
 
-`Command.Phase` is **not** a grant — it selects among sets the approved
-policy already contains. `PhaseProvision` is a RunAnywhere-authored setup
-or install step; `PhaseRun` is agent code. The session daemon assigns it:
-provision for toolchain and boot-time installs, run for everything an
-agent asks for, including mid-session installs (a registries-approved
-session already has the registry hosts in its run-phase allowlist, so
-they need no extra reach).
+`Command.Phase` is **not** a grant. It selects between sets that the
+approved policy already contains. `PhaseProvision` is a setup or install
+step that RunAnywhere wrote. `PhaseRun` is agent code. The session daemon
+sets it: provision for toolchain steps and boot-time installs, run for
+everything that an agent asks for. Mid-session installs are run-phase: a
+registries-approved session already has the registry hosts in its
+run-phase allowlist, so they need no extra reach.
 
 `NetworkPolicy.EgressFor(phase) (egress.Policy, error)` is the single
-place that mapping lives — **build rules from it, not from the fields**,
-so a backend cannot disagree with the approval screen. It fails rather
-than falling back to something permissive: a policy that will not parse
-is one nothing should run under.
+place where that map lives. **Build rules from it, not from the fields.**
+Then a backend cannot disagree with the approval screen. It fails, and
+does not fall back to a wide policy: nothing may run under a policy that
+does not parse.
 
 | Phase | Allowlist |
 | --- | --- |
 | `PhaseProvision` | `AllowHosts` + `ProvisionHosts` + `RegistryHosts` |
 | `PhaseRun` | `AllowHosts`, plus `RegistryHosts` only if `AllowRegistries` |
 
-Reaching `PhaseRun` locks the policy down for the rest of the instance's
-life. **Known gap, vz only:** that backend applies its ruleset only on the
-first `PhaseRun` command, so `EgressFor(PhaseProvision)` is computed and not
-enforced — provisioning and boot-time installs run with unrestricted egress
-there. The linuxns backend enforces both phases from boot, because its
-enforcement point is a host-side proxy rather than an in-guest ruleset that
-has to be installed first. See the known-gaps list in `CLAUDE.md`.
+When the instance gets to `PhaseRun`, the policy locks for the remainder
+of the instance's life. **Known gap, vz only:** that backend applies its
+ruleset only on the first `PhaseRun` command. Thus it computes
+`EgressFor(PhaseProvision)` but does not enforce it: provisioning and
+boot-time installs run there with no egress limit. The linuxns backend
+enforces both phases from boot, because its enforcement point is a proxy
+on the host, not a ruleset in the guest that must first go in. See the
+known-gaps list in `CLAUDE.md`.
 
 ## Backend selection (select.go)
 
-Platform packages register a constructor per GOOS via
-`Register(goos, ctor)` — wired in `cmd/runanywhere`'s `init` (vz for
-darwin, linuxns for linux). `ForHost()` picks the backend for the current
-platform and errors descriptively on unsupported ones.
+Platform packages register one constructor for each GOOS with
+`Register(goos, ctor)`. The `init` in `cmd/runanywhere` connects them (vz
+for darwin, linuxns for linux). `ForHost()` selects the backend for the
+current platform, and gives a clear error on platforms with no support.
 
-A backend may need the binary to route an argument of its own —
-`linuxns.InitArg`, which is how it re-execs itself as a sandbox's init.
-Any program embedding these backends has to dispatch that before its own
-argument parsing; a program that does not gets a child that runs *itself*
-inside the new namespaces instead of the init.
+A backend can need the binary to route an argument of its own:
+`linuxns.InitArg`, which is how that backend runs itself again as the
+init of a sandbox. A program that includes these backends must dispatch
+that argument before its own argument parsing. A program that does not
+gets a child that runs *itself* inside the new namespaces, instead of the
+init.
 
 ## Testing
 
-`sandbox/sandboxtest` provides the in-memory fake (see
-[sandbox-sandboxtest.md](sandbox-sandboxtest.md)); anything above the
-seam is unit-testable with it, no entitlements or VMs required.
+`sandbox/sandboxtest` supplies the fake backend in memory (see
+[sandbox-sandboxtest.md](sandbox-sandboxtest.md)). All the layers above
+the seam are unit-testable with it. No entitlements and no VMs are
+necessary.
