@@ -286,11 +286,12 @@ func TestZeroGrantSurfaced(t *testing.T) {
 // fakeOps records every seam call, fails with crafted errors, and can hold
 // a lifecycle verb open — for the tests that need the seam observable.
 type fakeOps struct {
-	mu       sync.Mutex
-	calls    []string
-	infoErr  error
-	info     session.Info
-	pauseErr error
+	mu        sync.Mutex
+	calls     []string
+	infoErr   error
+	info      session.Info
+	pauseErr  error
+	createErr error
 	// pauseGate, when non-nil, blocks Pause until closed — the "blocked
 	// behind a long exec" case.
 	pauseGate chan struct{}
@@ -345,6 +346,23 @@ func (f *fakeOps) Pause(name string) (*session.State, error) {
 	}
 	return &session.State{Spec: session.Spec{Name: name}, Status: session.StatusPaused}, nil
 }
+func (f *fakeOps) StartProcess(ctx context.Context, name, process string, opts session.ProcessOptions) error {
+	auto := "nil"
+	if opts.Autostart != nil {
+		auto = fmt.Sprintf("%v", *opts.Autostart)
+	}
+	f.record(fmt.Sprintf("StartProcess %s %s cmd=%q port=%d auto=%s confirm=%v",
+		name, process, opts.Command, opts.ReadyPort, auto, opts.ConfirmAutostart))
+	return nil
+}
+func (f *fakeOps) StopProcess(ctx context.Context, name, process string) error {
+	f.record("StopProcess " + name + " " + process)
+	return nil
+}
+func (f *fakeOps) RestartProcess(ctx context.Context, name, process string) error {
+	f.record("RestartProcess " + name + " " + process)
+	return nil
+}
 func (f *fakeOps) Resume(ctx context.Context, name string) (*session.State, error) {
 	f.record("Resume " + name)
 	return &session.State{Spec: session.Spec{Name: name}, Status: session.StatusReady}, nil
@@ -360,6 +378,15 @@ func (f *fakeOps) Destroy(ctx context.Context, name string) error {
 func (f *fakeOps) Update(ctx context.Context, spec session.Spec) (*session.State, error) {
 	f.record("Update " + spec.Name)
 	return &session.State{Spec: spec, Status: session.StatusReady}, nil
+}
+func (f *fakeOps) Create(ctx context.Context, spec session.Spec, progress io.Writer) error {
+	f.record(fmt.Sprintf("Create %s digest=%s repo=%q hosts=%v persist=%v",
+		spec.Name, spec.Digest(), spec.RepoDir, spec.AllowHosts, spec.Persist))
+	if f.createErr != nil {
+		return f.createErr
+	}
+	fmt.Fprintf(progress, "booting %s\n", spec.Name)
+	return nil
 }
 
 // TestSessionErrorReachesClientVerbatim: session-layer error text carries
@@ -451,6 +478,27 @@ func TestNoExecOrFileRoutes(t *testing.T) {
 		"POST /api/sessions/{name}/update",
 		"GET /api/approvals",
 		"POST /api/approvals/{id}/decision",
+		// assist is the deliberate exception to "no exec route": it does
+		// not add exec to the seam — it runs the operator's Claude CLI,
+		// which acts through the MCP surface under the approved policy.
+		"POST /api/sessions/{name}/assist",
+		// M7: manual process control. A managed process is not a grant —
+		// it runs what the approved policy already permits — and autostart
+		// cannot be armed from this surface.
+		"POST /api/sessions/{name}/processes",
+		"POST /api/sessions/{name}/processes/{proc}/stop",
+		"POST /api/sessions/{name}/processes/{proc}/restart",
+		// M8: composing a new sandbox. The human is the composer, and the
+		// apply step recomputes the digest of the summary it displayed —
+		// the same ceremony M4's editor keeps. Still no exec, no file
+		// route, and nothing here touches a box that already exists.
+		"GET /api/new",
+		"POST /api/new/preview",
+		"POST /api/new/create",
+		// M9: the agent-led composer. Claude drafts, the human approves —
+		// the draft is job-record data that prefills the form, and the
+		// preview/create ceremony above is what applies anything.
+		"POST /api/new/assist",
 	}
 	got := append([]string(nil), s.routes...)
 	sort.Strings(got)
@@ -464,8 +512,17 @@ func TestNoExecOrFileRoutes(t *testing.T) {
 		}
 	}
 	// The words that must never appear in a pattern, whatever the list
-	// above evolves into.
+	// above evolves into. The process routes are the deliberate exemption
+	// (M7): a managed process is not a grant, and its restart route
+	// necessarily carries "start". Exempting exact patterns — never a
+	// prefix — keeps the guard on every future route.
+	exempt := map[string]bool{
+		"POST /api/sessions/{name}/processes/{proc}/restart": true,
+	}
 	for _, r := range got {
+		if exempt[r] {
+			continue
+		}
 		for _, banned := range []string{"exec", "file", "install", "start", "write"} {
 			if strings.Contains(r, banned) {
 				t.Errorf("route %q contains %q — the UI does not run code or touch workspaces", r, banned)

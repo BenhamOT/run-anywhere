@@ -74,7 +74,16 @@
     lastUpdate: 0,
     detail: null, // {name, policy, logs, logLines, probe, probeErr, row}
     edit: null, // {name, view, draft, preview, error} — the M4 edit flow
-    job: null, // {id, sessionName, verb, note, error, hint, done}
+    create: null, // {view, mode, draft, plan, error} — the M8/M9 new-sandbox flow
+    job: null, // {id, sessionName, verb, note, error, hint, done, result}
+    // policyRequest is an assist run's policy-change request: DATA until
+    // the human approves it through the edit ceremony, dismissable without
+    // a trace. {session, request} or null.
+    policyRequest: null,
+    // assistConvos maps a session name to the id of its open assist
+    // conversation, so a follow-up message reaches a Claude that remembers
+    // the exchange. Kept outside state.detail, which loadDetail rebuilds.
+    assistConvos: {},
     modal: null, // {name, row} for the destroy confirmation
     approvals: null, // {approvals, nonce} — the M5 queue
     approvalsKey: "",
@@ -331,6 +340,16 @@
       .catch(() => {});
 
   // --- list view ----------------------------------------------------------
+  // newSandboxBar is the composer's entry point. It sits above the list on
+  // every state of it, empty or not.
+  const newSandboxBar = () => {
+    const bar = el("div", "actions list-actions");
+    const a = el("a", "btn btn-link", "New sandbox");
+    a.href = "#/new";
+    bar.appendChild(a);
+    return bar;
+  };
+
   const renderList = () => {
     clear(main);
     const approvals = renderApprovals();
@@ -339,6 +358,7 @@
       main.appendChild(el("p", "notice", "Loading…"));
       return;
     }
+    main.appendChild(newSandboxBar());
     if (state.sessions.length === 0) {
       const empty = el("div", "empty");
       empty.appendChild(el("p", "notice", "No sandboxes on this machine."));
@@ -346,7 +366,7 @@
         el(
           "p",
           "notice",
-          "Start one from a terminal or an agent — this page can see and control boxes, but it cannot create them:"
+          "Compose one above — you declare the policy, read the summary it will enforce, and approve it. The same thing from a terminal:"
         )
       );
       empty.appendChild(el("pre", "", "runanywhere sandbox start <dir>"));
@@ -462,8 +482,13 @@
   };
 
   // --- lifecycle actions ------------------------------------------------
-  const runVerb = (name, verb, body) => {
-    apiPost("/api/sessions/" + encodeURIComponent(name) + "/" + verb, body)
+  const runVerb = (name, verb, body) =>
+    runJob(name, verb, "/api/sessions/" + encodeURIComponent(name) + "/" + verb, body);
+
+  // runJob POSTs to a job-starting route and attaches the banner to the
+  // job. verb is display text only; the path carries the route.
+  const runJob = (name, verb, path, body) => {
+    apiPost(path, body)
       .then((r) => r.json().then((data) => ({ status: r.status, data })))
       .then(({ status, data }) => {
         if (status === 202 || status === 409) {
@@ -499,14 +524,77 @@
           state.job.done = job.done;
           state.job.error = job.error || "";
           state.job.hint = job.hint || "";
+          state.job.transcript = job.transcript || [];
+          state.job.transcriptTruncated = !!job.transcript_truncated;
+          state.job.result = job.result || null;
           render();
           if (!job.done) {
             setTimeout(tick, 500);
           } else {
             // The disk state changed; the SSE snapshot catches the list up,
             // and the detail's policy/logs are refreshed here.
-            if (state.detail) loadDetail(state.detail.name);
-            if (!job.error) setTimeout(() => {
+            const verb = state.job.verb || "";
+            // A finished compose hands its draft to the form. The draft is
+            // Claude's proposal and nothing more: the human reviews every
+            // field, and the preview/approve ceremony is unchanged.
+            if (verb === "compose") {
+              const res = job.result;
+              if (!job.error && state.create && res && res.kind === "spec_draft") {
+                state.create.draft = res.spec || {};
+                state.create.draftName = (res.spec && res.spec.name) || state.create.draftName || "";
+                state.create.explanation = res.explanation || "";
+                state.create.warnings = res.warnings || [];
+                // The drafted first process prefills the form's process
+                // fields — the human edits it like any other field, and the
+                // create step starts it after the approved policy boots.
+                if (res.process) {
+                  state.create.proc = {
+                    name: res.process.name || "",
+                    command: res.process.command || "",
+                    port: res.process.ready_port ? String(res.process.ready_port) : "",
+                  };
+                }
+                state.create.mode = "form";
+                state.job = null;
+                render();
+                return;
+              }
+              // A failed compose keeps its banner (error + transcript) on
+              // the describe screen for the user to read and dismiss.
+            }
+            // An assist run's outcome: the conversation id a reply should
+            // continue, and possibly a policy-change request — data the
+            // human approves or rejects; nothing has been applied.
+            if (verb === "assist" && job.result && job.result.kind === "assist") {
+              const assistSession = state.job.sessionName;
+              if (job.result.conversation) {
+                state.assistConvos[assistSession] = job.result.conversation;
+              }
+              if (job.result.request && job.result.request.kind === "policy_request") {
+                state.policyRequest = { session: assistSession, request: job.result.request };
+              }
+            }
+            // An applied update supersedes whatever request prefilled it.
+            if (verb === "update" && !job.error && state.policyRequest &&
+                state.policyRequest.session === state.job.sessionName) {
+              state.policyRequest = null;
+            }
+            // A finished create has a box to open — the composer's screen
+            // has nothing left to say once its session exists.
+            if (verb === "create" && !job.error) {
+              state.create = null;
+              location.hash = "#/s/" + encodeURIComponent(state.job.sessionName);
+            }
+            if (state.detail) {
+              const detailName = state.detail.name;
+              loadDetail(detailName);
+              // A finished process verb probes for the live states — still
+              // riding the explicit click that started the job.
+              if (!state.job.error && verb.startsWith("process")) probe(detailName);
+            }
+            // An assist job's transcript ends with Claude's report — it
+            // stays on screen until the user dismisses it.
+            if (!job.error && state.job.verb !== "assist") setTimeout(() => {
               if (state.job && state.job.id === id) {
                 state.job = null;
                 render();
@@ -583,6 +671,10 @@
     if (!state.job || state.job.sessionName !== name) return null;
     const j = state.job;
     const div = el("div", "job " + (j.error ? "job-error" : j.done ? "job-done" : "job-running"));
+    const dismiss = () => div.appendChild(button("dismiss", "btn btn-small", () => {
+      state.job = null;
+      render();
+    }));
     if (!j.done) {
       div.appendChild(el("span", "job-verb", j.verb + "…"));
       if (j.note) div.appendChild(el("span", "job-note", j.note));
@@ -590,12 +682,21 @@
       div.appendChild(el("span", "job-verb", j.verb + " failed"));
       div.appendChild(el("pre", "job-err-text", j.error));
       if (j.hint) div.appendChild(el("span", "job-note", j.hint));
-      div.appendChild(button("dismiss", "btn btn-small", () => {
-        state.job = null;
-        render();
-      }));
+      dismiss();
     } else {
       div.appendChild(el("span", "job-verb", j.verb + " done"));
+      if ((j.transcript || []).length) dismiss();
+    }
+    // The live transcript (the assist verb streams Claude's work). Rendered
+    // as textContent in a <pre>, exactly like every other untrusted string.
+    if ((j.transcript || []).length) {
+      if (j.transcriptTruncated) {
+        div.appendChild(el("p", "caption", "…earlier transcript lines dropped…"));
+      }
+      const pre = el("pre", "job-transcript", j.transcript.join("\n\n"));
+      div.appendChild(pre);
+      // Keep the newest line in view while the job runs.
+      setTimeout(() => { pre.scrollTop = pre.scrollHeight; }, 0);
     }
     return div;
   };
@@ -653,6 +754,12 @@
     const banner = renderJobBanner(d.name);
     if (banner) main.appendChild(banner);
 
+    // A pending policy-change request from an assist run sits above the
+    // fold: it is the one thing on this page waiting on the human.
+    if (state.policyRequest && state.policyRequest.session === d.name) {
+      main.appendChild(policyRequestCard(d.name, state.policyRequest.request));
+    }
+
     const actions = lifecycleButtons(row);
     const editBtn = button("Edit policy", "btn", () => {
       location.hash = "#/s/" + encodeURIComponent(d.name) + "/edit";
@@ -680,7 +787,9 @@
       digestRow.appendChild(dv);
       digestRow.appendChild(copyButton(d.policy.digest));
       polPanel.appendChild(digestRow);
-      if (row.state.updated) {
+      // A zero time serializes as year 1, not as an absent field — the
+      // same guard uptimeOf applies to state.booted.
+      if (row.state.updated && !row.state.updated.startsWith("0001-")) {
         kv(polPanel, "re-approved", new Date(row.state.updated).toLocaleString());
       }
       const clone = el("div", "clone");
@@ -699,8 +808,123 @@
     if (d.policy) {
       right.appendChild(breakdownPanel(row, d.policy));
     }
+    right.appendChild(assistPanel(row, d));
     right.appendChild(processesPanel(row, d));
     right.appendChild(logPanel(d));
+  };
+
+  // The policy-request card: Claude hit the approved policy's edge during
+  // an assist run and asked for more. The card is rendered exactly like an
+  // approval record — the UI supplies the labels, the request supplies only
+  // values, no links, no markdown — and its one affordance is the existing
+  // edit ceremony, prefilled. Reject discards data; nothing was applied.
+  const policyRequestCard = (name, req) => {
+    const card = el("section", "panel request-card");
+    card.appendChild(el("h3", "", "Claude requests a policy change"));
+    if (req.reason) approvalRow(card, "reason (Claude's words)", req.reason);
+    const hosts = req.add_hosts || [];
+    if (hosts.length) {
+      const rowEl = approvalRow(card, "add hosts", hosts.join(", "));
+      if (hosts.some((h) => h.split(".").some((l) => l.startsWith("xn--")))) {
+        rowEl.appendChild(el("span", "chip chip-warn", "punycode hostname — check it"));
+      }
+    }
+    if ((req.add_packages || []).length) approvalRow(card, "add packages", req.add_packages.join(", "));
+    if (req.add_registries) approvalRow(card, "add registries", "yes — package installs all session");
+    if ((req.add_forward_ports || []).length) approvalRow(card, "add ports", req.add_forward_ports.join(", "));
+    if ((req.add_secret_names || []).length) approvalRow(card, "add secrets", req.add_secret_names.join(", "));
+    card.appendChild(
+      el(
+        "p",
+        "caption",
+        "Nothing has changed yet. Review opens the policy editor prefilled with this request — the same diff, verbatim summary, and read-to-the-end approval apply, and approving restarts the box."
+      )
+    );
+    const bar = el("div", "actions");
+    const reject = button("Reject", "btn", () => {
+      state.policyRequest = null;
+      render();
+    });
+    bar.appendChild(reject);
+    bar.appendChild(
+      button("Review in the policy editor", "btn", () => {
+        location.hash = "#/s/" + encodeURIComponent(name) + "/edit";
+      })
+    );
+    card.appendChild(bar);
+    return card;
+  };
+
+  // The assist pane: describe a process, and the operator's own Claude Code
+  // CLI sets it up through the runanywhere MCP tools — under this box's
+  // approved policy, which nothing on that path can widen. The server holds
+  // no model key; no CLI on PATH means the pane says so and does nothing.
+  const assistPanel = (row, d) => {
+    const p = panel("Ask Claude to start a process");
+    const assist = (state.meta && state.meta.assist) || { available: false };
+    if (!assist.available) {
+      p.appendChild(el("p", "notice", assist.reason || "The Claude Code CLI is not on PATH."));
+      return p;
+    }
+    const sessionName = row.state.spec.name;
+    // An open conversation makes this pane a back-and-forth: the next
+    // message resumes a Claude that remembers what it did and why. The id
+    // came from the last assist job's record; the server refuses one that
+    // has expired or belongs to another box.
+    const convo = state.assistConvos[sessionName] || "";
+    p.appendChild(
+      el(
+        "p",
+        "caption",
+        (convo
+          ? "This continues the conversation above — Claude remembers what it did in this box. "
+          : "Describe the process. ") +
+          "Your Claude Code CLI does the work through the MCP tools, under this box's approved policy — this pane cannot widen it. When the policy blocks the work, Claude can request a change, which you approve or reject."
+      )
+    );
+    const area = el("textarea", "assist-input");
+    area.rows = 3;
+    area.placeholder = convo
+      ? "e.g. the server answers 404 on / — check its log and fix the start command"
+      : "e.g. start the dev server in /app on port 3000 and check that it answers";
+    // render() rebuilds this panel on every SSE tick and job poll; the
+    // draft lives in state so a rebuild never eats what was typed.
+    area.value = d.assistDraft || "";
+    area.addEventListener("input", () => { d.assistDraft = area.value; });
+    p.appendChild(area);
+    const err = el("p", "notice error");
+    p.appendChild(err);
+    const bar = el("div", "actions");
+    const busy = state.job && state.job.sessionName === sessionName && !state.job.done;
+    const send = (conversation) => {
+      const text = area.value.trim();
+      if (!text) {
+        err.textContent = "describe the process first";
+        return;
+      }
+      err.textContent = "";
+      d.assistDraft = "";
+      runVerb(sessionName, "assist", { instructions: text, conversation });
+    };
+    const go = button(convo ? "Reply to Claude" : "Send to Claude", "btn", () => send(convo));
+    if (row.live !== "running") {
+      go.disabled = true;
+      go.title = "the box is not running — Claude can only work in a running session";
+    } else if (busy) {
+      go.disabled = true;
+      go.title = "a job is already running for this session";
+    }
+    bar.appendChild(go);
+    if (convo) {
+      bar.appendChild(
+        button("New conversation", "btn btn-small", () => {
+          delete state.assistConvos[sessionName];
+          render();
+        })
+      );
+    }
+    p.appendChild(bar);
+    return p;
   };
 
   const breakdownPanel = (row, policy) => {
@@ -777,7 +1001,28 @@
       kv(p, "packages", policy.packages.join(", ") + (policy.package_manager ? " (" + policy.package_manager + ")" : ""));
     }
     if (policy.runtime && policy.runtime !== "none") kv(p, "runtime", policy.runtime);
-    if ((policy.forward_ports || []).length) kv(p, "ports", policy.forward_ports.join(", ") + " → localhost");
+    // Forwarded ports, with the LIVE host address when the box is up: the
+    // host side comes from state.forwards (it can differ from the guest
+    // port when the port was busy on this machine at boot), and only the
+    // ports listed here are reachable from this machine at all.
+    if ((policy.forward_ports || []).length) {
+      const forwards = row.state.forwards || {};
+      const wrap = el("div", "kv-block");
+      wrap.appendChild(el("span", "k", "ports"));
+      const listEl = el("ul", "hosts");
+      for (const guest of policy.forward_ports) {
+        const li = el("li", "");
+        const host = forwards[String(guest)];
+        if (host) {
+          li.appendChild(forwardLink(String(guest), host));
+        } else {
+          li.appendChild(el("span", "", guest + " → localhost (forwarded when the box runs)"));
+        }
+        listEl.appendChild(li);
+      }
+      wrap.appendChild(listEl);
+      p.appendChild(wrap);
+    }
     for (const [k, v] of Object.entries(policy.set_env || {})) {
       kv(p, "env", k + "=" + v);
     }
@@ -793,47 +1038,149 @@
 
   const processesPanel = (row, d) => {
     const p = panel("Processes");
+    const sessionName = row.state.spec.name;
+    const running = row.live === "running";
+    const base = "/api/sessions/" + encodeURIComponent(sessionName) + "/processes";
+    const notRunning = "the box is not running — resume it first";
     const recorded = row.state.processes || [];
+
     if (!recorded.length) {
       p.appendChild(el("p", "notice", "No managed processes recorded."));
-      return p;
-    }
-    p.appendChild(
-      el("p", "caption", 'recorded in state.json — not asked of the box')
-    );
-    const canProbe = row.live === "running" || row.live === "paused";
-    if (canProbe) {
-      p.appendChild(button("Check live status", "btn btn-small", () => probe(row.state.spec.name)));
-    }
-    if (d.probeErr) p.appendChild(el("p", "notice error", d.probeErr));
+    } else {
+      p.appendChild(
+        el("p", "caption", 'recorded in state.json — not asked of the box')
+      );
+      const canProbe = row.live === "running" || row.live === "paused";
+      if (canProbe) {
+        p.appendChild(button("Check live status", "btn btn-small", () => probe(sessionName)));
+      }
+      if (d.probeErr) p.appendChild(el("p", "notice error", d.probeErr));
 
-    const live = {};
-    let probed = false;
-    if (d.probe && d.probe !== "pending") {
-      probed = true;
-      for (const ps of d.probe.processes || []) live[ps.name] = ps.state;
+      const live = {};
+      let probed = false;
+      if (d.probe && d.probe !== "pending") {
+        probed = true;
+        for (const ps of d.probe.processes || []) live[ps.name] = ps.state;
+      }
+      const listEl = el("div", "proc-list");
+      for (const proc of recorded) {
+        const rowEl = el("div", "proc " + (probed ? "" : "proc-recorded"));
+        rowEl.appendChild(el("span", "proc-name", proc.name));
+        if (probed) {
+          const st = live[proc.name] || "unknown";
+          const c = el("span", "chip chip-proc-" + st, st);
+          if (st === "unknown" && row.live === "paused") {
+            c.title = "the box is paused, so nothing inside it is running or gone";
+            rowEl.appendChild(c);
+            rowEl.appendChild(el("span", "caption", "paused — suspended, neither running nor gone"));
+          } else {
+            rowEl.appendChild(c);
+          }
+        }
+        rowEl.appendChild(el("span", "proc-cmd", proc.command));
+        if (proc.autostart) rowEl.appendChild(el("span", "pill", "autostart"));
+        // Reachability, stated per process: a ready port that the approved
+        // policy forwards gets its localhost link; one it does not forward
+        // gets the reason Chrome cannot connect.
+        if (proc.ready_port) {
+          const host = (row.state.forwards || {})[String(proc.ready_port)];
+          if (host) {
+            rowEl.appendChild(forwardLink(String(proc.ready_port), host));
+          } else if (!(row.state.spec.forward_ports || []).includes(proc.ready_port)) {
+            rowEl.appendChild(
+              el("span", "caption proc-unreachable",
+                "port " + proc.ready_port + " is not forwarded — reachable only inside the box; Edit policy adds it")
+            );
+          }
+        }
+        // The per-process switches. Start restores the recorded command
+        // (name-only, the on/off-switch shape); the daemon refuses what
+        // does not apply ("already running") and the banner shows it.
+        const acts = el("span", "proc-actions");
+        const small = (label, onClick) => {
+          const b = button(label, "btn btn-small", onClick);
+          if (!running) {
+            b.disabled = true;
+            b.title = notRunning;
+          }
+          acts.appendChild(b);
+        };
+        const procPath = base + "/" + encodeURIComponent(proc.name);
+        small("start", () => runJob(sessionName, "process start", base, { process: proc.name }));
+        small("restart", () => runJob(sessionName, "process restart", procPath + "/restart"));
+        small("stop", () => runJob(sessionName, "process stop", procPath + "/stop"));
+        rowEl.appendChild(acts);
+        listEl.appendChild(rowEl);
+      }
+      if (d.probe === "pending") p.appendChild(el("p", "notice", "asking the box…"));
+      p.appendChild(listEl);
     }
-    const listEl = el("div", "proc-list");
-    for (const proc of recorded) {
-      const rowEl = el("div", "proc " + (probed ? "" : "proc-recorded"));
-      rowEl.appendChild(el("span", "proc-name", proc.name));
-      if (probed) {
-        const st = live[proc.name] || "unknown";
-        const c = el("span", "chip chip-proc-" + st, st);
-        if (st === "unknown" && row.live === "paused") {
-          c.title = "the box is paused, so nothing inside it is running or gone";
-          rowEl.appendChild(c);
-          rowEl.appendChild(el("span", "caption", "paused — suspended, neither running nor gone"));
-        } else {
-          rowEl.appendChild(c);
+
+    // Start a new process — the manual half of the assist pane. It runs
+    // under the approved policy like any exec; there is no autostart here
+    // (arming it needs the CLI's --confirm-autostart, a deliberate ask).
+    p.appendChild(el("p", "caption", "Start a new process — a guest shell command, run in /app under the approved policy:"));
+    const draft = d.procDraft || (d.procDraft = { name: "", command: "", port: "" });
+    const form = el("div", "proc-form");
+    const input = (key, className, placeholder) => {
+      const i = el("input", "proc-input " + className);
+      i.type = "text";
+      i.placeholder = placeholder;
+      i.value = draft[key];
+      i.addEventListener("input", () => { draft[key] = i.value; });
+      form.appendChild(i);
+      return i;
+    };
+    const nameIn = input("name", "proc-in-name", "name (e.g. web)");
+    const cmdIn = input("command", "proc-in-cmd", "command (e.g. python3 -m http.server 8000)");
+    const portIn = input("port", "proc-in-port", "ready port (optional)");
+    p.appendChild(form);
+    // Say up front when the typed port is one this machine will not be able
+    // to reach — before the start, not after the failed curl.
+    const portNote = el("p", "caption proc-unreachable");
+    const updatePortNote = () => {
+      const n = parseInt(portIn.value.trim(), 10);
+      portNote.textContent =
+        !isNaN(n) && n > 0 && !(row.state.spec.forward_ports || []).includes(n)
+          ? "port " + n + " is not in the approved forwarded ports — the process can run, but this machine cannot reach it. Edit policy adds the port (and restarts the box)."
+          : "";
+    };
+    portIn.addEventListener("input", updatePortNote);
+    updatePortNote();
+    p.appendChild(portNote);
+    const err = el("p", "notice error");
+    p.appendChild(err);
+    const bar = el("div", "actions");
+    const go = button("Start process", "btn", () => {
+      const name = nameIn.value.trim();
+      const command = cmdIn.value.trim();
+      const portText = portIn.value.trim();
+      if (!name) {
+        err.textContent = "give the process a name";
+        return;
+      }
+      let port = 0;
+      if (portText !== "") {
+        port = parseInt(portText, 10);
+        if (isNaN(port) || port < 1 || port > 65535) {
+          err.textContent = "ready port must be a port number";
+          return;
         }
       }
-      rowEl.appendChild(el("span", "proc-cmd", proc.command));
-      if (proc.autostart) rowEl.appendChild(el("span", "pill", "autostart"));
-      listEl.appendChild(rowEl);
+      err.textContent = "";
+      d.procDraft = { name: "", command: "", port: "" };
+      runJob(sessionName, "process start", base, {
+        process: name,
+        command: command,
+        ready_port: port,
+      });
+    });
+    if (!running) {
+      go.disabled = true;
+      go.title = notRunning;
     }
-    if (d.probe === "pending") p.appendChild(el("p", "notice", "asking the box…"));
-    p.appendChild(listEl);
+    bar.appendChild(go);
+    p.appendChild(bar);
     return p;
   };
 
@@ -955,8 +1302,8 @@
   // collections are OMITTED, never sent as [] — the digest is JSON, where
   // [] and null differ (the server normalizes too; this keeps the payload
   // honest).
-  const buildDraftSpec = (form, view) => {
-    const spec = { name: view.spec.name };
+  const buildDraftSpec = (form, name) => {
+    const spec = { name };
     const repo = form.repo.value.trim();
     if (repo) spec.repo_dir = repo;
     if (form.runtime.value) spec.runtime = form.runtime.value;
@@ -1002,15 +1349,112 @@
     form.appendChild(wrap);
   };
 
+  // specFormFields builds the policy form itself — every field of a spec,
+  // in one place, because the editor (M4) and the composer (M8) must offer
+  // the same grants in the same words. A grant that appears in one and not
+  // the other is a grant a human meets in two different framings.
+  // vocab supplies what this binary can provision; lock disables the
+  // persist control with its reason (an update may not drop persistence).
+  const specFormFields = (form, spec, vocab, lock) => {
+    field(form, "repo dir", "repo", spec.repo_dir || "", "host directory mounted read-write at /app; empty = private scratch workspace");
+    const rtWrap = el("label", "field");
+    rtWrap.appendChild(el("span", "field-label", "runtime"));
+    const rtSel = el("select");
+    rtSel.name = "runtime";
+    for (const rt of [""].concat(vocab.runtimes || [])) {
+      const opt = el("option", "", rt === "" ? "(none)" : rt);
+      opt.value = rt;
+      if ((spec.runtime || "") === rt) opt.selected = true;
+      rtSel.appendChild(opt);
+    }
+    rtWrap.appendChild(rtSel);
+    form.appendChild(rtWrap);
+
+    field(form, "packages", "packages", (spec.packages || []).join(", "), "comma-separated; installed at boot; part of the approval digest");
+    field(form, "allowed hosts", "hosts", (spec.allow_hosts || []).join(", "), "egress allowlist; wildcards are refused — list exact hostnames");
+
+    const regWrap = el("label", "field field-check");
+    const regBox = el("input");
+    regBox.type = "checkbox";
+    regBox.name = "registries";
+    regBox.checked = !!spec.allow_registries;
+    regWrap.appendChild(regBox);
+    regWrap.appendChild(el("span", "", "registries — the runtime's package registries stay reachable all session"));
+    form.appendChild(regWrap);
+
+    if ((vocab.capabilities || []).length) {
+      const capWrap = el("div", "field");
+      capWrap.appendChild(el("span", "field-label", "capabilities"));
+      for (const cap of vocab.capabilities) {
+        const lab = el("label", "field-check");
+        const box = el("input");
+        box.type = "checkbox";
+        box.dataset.cap = cap;
+        box.checked = (spec.capabilities || []).includes(cap);
+        lab.appendChild(box);
+        lab.appendChild(el("span", "", cap));
+        capWrap.appendChild(lab);
+      }
+      form.appendChild(capWrap);
+    }
+
+    const perWrap = el("label", "field field-check");
+    const perBox = el("input");
+    perBox.type = "checkbox";
+    perBox.name = "persist";
+    perBox.checked = !!spec.persist;
+    if (lock && lock.persistLocked) {
+      perBox.disabled = true;
+      perWrap.title = lock.persistReason;
+    }
+    perWrap.appendChild(perBox);
+    perWrap.appendChild(
+      el("span", "", "persist — keep the disk when it stops" + (lock && lock.persistLocked ? " (cannot be taken away: " + lock.persistReason + ")" : ""))
+    );
+    form.appendChild(perWrap);
+
+    field(form, "forwarded ports", "ports", (spec.forward_ports || []).join(", "), "guest ports forwarded to localhost");
+    field(form, "secrets", "secrets", (spec.secret_names || []).join(", "), "names only; values come from the keychain/environment at boot");
+
+    const envWrap = el("label", "field");
+    envWrap.appendChild(el("span", "field-label", "env (K=V per line)"));
+    const envArea = el("textarea");
+    envArea.name = "setenv";
+    envArea.rows = 3;
+    envArea.value = Object.entries(spec.set_env || {})
+      .map(([k, v]) => k + "=" + v)
+      .join("\n");
+    envWrap.appendChild(envArea);
+    form.appendChild(envWrap);
+
+    field(form, "idle seconds", "idle", String(spec.idle_seconds || 0), "0 = default 30m; negative = no timeout");
+    field(form, "max age seconds", "maxage", String(spec.max_age_seconds || 0), "0 = no lifetime cap");
+  };
+
+  // A wildcard host is refused by the server (the firewall cannot enforce
+  // one), so it is caught here too — a round trip to be told what the
+  // caption already said is friction, not safety.
+  const wildcardIn = (hosts) => (hosts || []).find((h) => h.includes("*")) || "";
+
   const renderEdit = () => {
     const e = state.edit;
+    // A pending policy-change request prefills this form with its merged
+    // spec — Claude's proposal folded into the current policy, computed
+    // and validated server-side. It changes only what the form STARTS
+    // from; the diff, the verbatim summary, and the typed-name approval
+    // below are what decide anything.
+    const pr =
+      state.policyRequest && state.policyRequest.session === e.name
+        ? state.policyRequest.request
+        : null;
     // A stream reconnect or SSE tick calls render(); rebuilding the form
     // then would wipe whatever the user has typed into it. The form is
     // rebuilt only when the edit flow itself changes shape.
     const key =
       (e.view ? "form" : "loading") +
       (e.preview ? ":review" : "") +
-      (e.error ? ":error" : "");
+      (e.error ? ":error" : "") +
+      (pr ? ":request" : "");
     if (e.renderedKey === key) return;
     e.renderedKey = key;
     clear(main);
@@ -1032,7 +1476,19 @@
       return;
     }
     const view = e.view;
-    const spec = view.spec;
+    let spec = view.spec;
+    if (pr && pr.merged) {
+      spec = pr.merged;
+      main.appendChild(
+        el(
+          "p",
+          "notice request-note",
+          "Prefilled with Claude's policy-change request" +
+            (pr.reason ? " — " + pr.reason : "") +
+            ". Review every field; nothing applies until you approve the diff."
+        )
+      );
+    }
     main.appendChild(
       el(
         "p",
@@ -1044,80 +1500,10 @@
     const form = el("form", "edit-form");
     form.addEventListener("submit", (ev) => ev.preventDefault());
 
-    field(form, "repo dir", "repo", spec.repo_dir || "", "host directory mounted read-write at /app; empty = private scratch workspace");
-    // runtime select
-    const rtWrap = el("label", "field");
-    rtWrap.appendChild(el("span", "field-label", "runtime"));
-    const rtSel = el("select");
-    rtSel.name = "runtime";
-    for (const rt of [""].concat(view.runtimes)) {
-      const opt = el("option", "", rt === "" ? "(none)" : rt);
-      opt.value = rt;
-      if ((spec.runtime || "") === rt) opt.selected = true;
-      rtSel.appendChild(opt);
-    }
-    rtWrap.appendChild(rtSel);
-    form.appendChild(rtWrap);
-
-    field(form, "packages", "packages", (spec.packages || []).join(", "), "comma-separated; installed at boot; part of the approval digest");
-    field(form, "allowed hosts", "hosts", (spec.allow_hosts || []).join(", "), "egress allowlist; wildcards are refused — list exact hostnames");
-
-    const regWrap = el("label", "field field-check");
-    const regBox = el("input");
-    regBox.type = "checkbox";
-    regBox.name = "registries";
-    regBox.checked = !!spec.allow_registries;
-    regWrap.appendChild(regBox);
-    regWrap.appendChild(el("span", "", "registries — the runtime's package registries stay reachable all session"));
-    form.appendChild(regWrap);
-
-    if (view.capabilities.length) {
-      const capWrap = el("div", "field");
-      capWrap.appendChild(el("span", "field-label", "capabilities"));
-      for (const cap of view.capabilities) {
-        const lab = el("label", "field-check");
-        const box = el("input");
-        box.type = "checkbox";
-        box.dataset.cap = cap;
-        box.checked = (spec.capabilities || []).includes(cap);
-        lab.appendChild(box);
-        lab.appendChild(el("span", "", cap));
-        capWrap.appendChild(lab);
-      }
-      form.appendChild(capWrap);
-    }
-
-    const perWrap = el("label", "field field-check");
-    const perBox = el("input");
-    perBox.type = "checkbox";
-    perBox.name = "persist";
-    perBox.checked = !!spec.persist;
-    if (view.persist_locked) {
-      perBox.disabled = true;
-      perWrap.title = view.persist_reason;
-    }
-    perWrap.appendChild(perBox);
-    perWrap.appendChild(
-      el("span", "", "persist — keep the disk when it stops" + (view.persist_locked ? " (cannot be taken away: " + view.persist_reason + ")" : ""))
-    );
-    form.appendChild(perWrap);
-
-    field(form, "forwarded ports", "ports", (spec.forward_ports || []).join(", "), "guest ports forwarded to localhost");
-    field(form, "secrets", "secrets", (spec.secret_names || []).join(", "), "names only; values come from the keychain/environment at boot");
-
-    const envWrap = el("label", "field");
-    envWrap.appendChild(el("span", "field-label", "env (K=V per line)"));
-    const envArea = el("textarea");
-    envArea.name = "setenv";
-    envArea.rows = 3;
-    envArea.value = Object.entries(spec.set_env || {})
-      .map(([k, v]) => k + "=" + v)
-      .join("\n");
-    envWrap.appendChild(envArea);
-    form.appendChild(envWrap);
-
-    field(form, "idle seconds", "idle", String(spec.idle_seconds || 0), "0 = default 30m; negative = no timeout");
-    field(form, "max age seconds", "maxage", String(spec.max_age_seconds || 0), "0 = no lifetime cap");
+    specFormFields(form, spec, view, {
+      persistLocked: view.persist_locked,
+      persistReason: view.persist_reason,
+    });
 
     const err = el("p", "notice error");
     form.appendChild(err);
@@ -1127,16 +1513,15 @@
       button("Preview changes", "btn", () => {
         let draft;
         try {
-          draft = buildDraftSpec(form, view);
+          draft = buildDraftSpec(form, view.spec.name);
         } catch (ex) {
           err.textContent = String(ex.message || ex);
           return;
         }
-        for (const h of draft.allow_hosts || []) {
-          if (h.includes("*")) {
-            err.textContent = 'wildcard host "' + h + '" — the firewall cannot enforce one; list exact hostnames';
-            return;
-          }
+        const wild = wildcardIn(draft.allow_hosts);
+        if (wild) {
+          err.textContent = 'wildcard host "' + wild + '" — the firewall cannot enforce one; list exact hostnames';
+          return;
         }
         apiPost("/api/sessions/" + encodeURIComponent(e.name) + "/preview", { spec: draft })
           .then((r) => r.json().then((body) => ({ ok: r.ok, body })))
@@ -1159,7 +1544,11 @@
   // The review step: the diff with widening rows called out, the verbatim
   // update summary (the carried-forward section is part of it and never
   // collapsed — it is the half a human cannot work out for themselves),
-  // and the typed-name confirmation.
+  // and an Approve button that unlocks only once the summary has been
+  // scrolled to its end — the same gate the approval pane and the create
+  // review use. The transition digest pins the box and the change, so no
+  // typed name is asked for here; destroy keeps its typed name because no
+  // digest can protect a delete.
   const renderReview = () => {
     const e = state.edit;
     const p = e.preview;
@@ -1193,19 +1582,16 @@
     }
     main.appendChild(table);
 
-    main.appendChild(el("p", "caption", "The full summary, verbatim — including what the box carries across the restart:"));
-    main.appendChild(el("pre", "policy-pre", p.summary));
+    main.appendChild(el("p", "caption", "The full summary, verbatim — including what the box carries across the restart. Read it to the end:"));
+    const pre = el("pre", "policy-pre ap-summary", p.summary);
+    main.appendChild(pre);
 
     const cmdRow = el("div", "cmd-row");
     cmdRow.appendChild(el("pre", "clone-pre", p.update_command));
     cmdRow.appendChild(copyButton(p.update_command));
     main.appendChild(cmdRow);
 
-    main.appendChild(el("p", "caption", "Applying restarts the box under this policy. Type the session name to confirm:"));
-    const input = el("input", "confirm-input");
-    input.type = "text";
-    input.placeholder = e.name;
-    main.appendChild(input);
+    main.appendChild(el("p", "caption", "Applying restarts the box under this policy."));
     const err = el("p", "notice error");
     main.appendChild(err);
 
@@ -1216,12 +1602,10 @@
         render();
       })
     );
-    bar.appendChild(
-      button("Approve and restart", "btn btn-danger", () => {
+    const approve = button("Approve and restart", "btn btn-danger", () => {
         apiPost("/api/sessions/" + encodeURIComponent(e.name) + "/update", {
           spec: e.draft,
           update_digest: p.update_digest,
-          confirm_name: input.value,
         })
           .then((r) => r.json().then((body) => ({ status: r.status, body })))
           .then(({ status, body }) => {
@@ -1235,8 +1619,374 @@
             }
           })
           .catch((ex) => (err.textContent = String(ex)));
+      });
+    // The same unlock the approval pane and the create review use: a
+    // summary nobody scrolled is a summary nobody approved.
+    const unlockIfRead = () => {
+      if (pre.scrollHeight - pre.scrollTop - pre.clientHeight < 4) {
+        approve.disabled = false;
+        approve.title = "";
+      }
+    };
+    approve.disabled = true;
+    approve.title = "scroll the summary to the end first";
+    pre.addEventListener("scroll", unlockIfRead);
+    setTimeout(unlockIfRead, 0); // short summaries need no scroll
+    bar.appendChild(approve);
+    main.appendChild(bar);
+  };
+
+  // --- new sandbox (M8): compose → review → create ------------------------
+  // The window composes a policy here, which it may do for one reason: the
+  // human is the composer. The ceremony is what makes that legitimate, and
+  // it is the editor's — the summary is shown VERBATIM as the server
+  // rendered it, and the create step sends back the digest the review
+  // displayed, which the server recomputes from the spec it will boot and
+  // refuses on a mismatch. Nothing typed here is trusted by the server.
+  const loadCreate = () => {
+    state.create = { view: null, plan: null, draft: null, error: null };
+    render();
+    api("/api/new")
+      .then((r) => r.json().then((body) => ({ ok: r.ok, body })))
+      .then(({ ok, body }) => {
+        if (!state.create) return;
+        if (!ok) {
+          state.create.error = body.error || "could not load the form";
+        } else {
+          state.create.view = body;
+        }
+        render();
+      })
+      .catch((e) => {
+        if (state.create) {
+          state.create.error = String(e);
+          render();
+        }
+      });
+  };
+
+  const renderCreate = () => {
+    const c = state.create;
+    const job =
+      state.job && (state.job.verb === "create" || state.job.verb === "compose")
+        ? state.job
+        : null;
+    const assistOK = !!(state.meta && state.meta.assist && state.meta.assist.available);
+    // Describe-first: the agent-led path is the primary one when the CLI
+    // is on PATH, and the manual form is one click away — both end at the
+    // same preview/approve ceremony.
+    if (!c.mode) c.mode = assistOK ? "describe" : "form";
+    // The form is rebuilt only when the flow changes shape; an SSE tick
+    // must not wipe what the user has typed. While the create job runs
+    // there is no input on screen, so its ticking transcript may rebuild.
+    const key =
+      (c.view ? "form" : "loading") +
+      ":" + c.mode +
+      (c.explanation ? ":drafted" : "") +
+      ":" + (c.warnings || []).length +
+      (c.plan ? ":review" : "") +
+      (c.error ? ":error" : "") +
+      (job ? ":job:" + job.verb + ":" + job.done + ":" + (job.note || "") + ":" + (job.transcript || []).length : "");
+    if (c.renderedKey === key) return;
+    c.renderedKey = key;
+    clear(main);
+    const back = el("a", "back", "← back to all sandboxes");
+    back.href = "#/";
+    main.appendChild(back);
+    main.appendChild(el("h2", "", "New sandbox"));
+
+    if (job) {
+      const banner = renderJobBanner(job.sessionName);
+      if (banner) main.appendChild(banner);
+      if (!job.done) {
+        main.appendChild(
+          el(
+            "p",
+            "caption",
+            job.verb === "compose"
+              ? "Claude is drafting the policy from your description. The draft fills the form for your review — nothing starts from it."
+              : "Booting " + job.sessionName + ". The box opens by itself when it is ready; leaving this page does not stop it."
+          )
+        );
+        return;
+      }
+    }
+    if (c.error) {
+      main.appendChild(el("p", "notice error", c.error));
+      return;
+    }
+    if (!c.view) {
+      main.appendChild(el("p", "notice", "Loading…"));
+      return;
+    }
+    if (c.plan) {
+      renderCreateReview();
+      return;
+    }
+    if (c.mode === "describe") {
+      renderDescribe(c);
+      return;
+    }
+    const view = c.view;
+    main.appendChild(
+      el(
+        "p",
+        "caption",
+        "Everything this box will ever be able to touch is declared here and fixed for the life of the boot. The next step shows the summary you approve."
+      )
+    );
+    if (c.explanation || (c.warnings || []).length) {
+      const note = el("div", "draft-note");
+      note.appendChild(
+        el(
+          "p",
+          "notice",
+          "Claude drafted this policy from your description — it has not seen your files. Review every field; nothing starts until you approve the summary on the next step."
+        )
+      );
+      if (c.explanation) note.appendChild(el("pre", "draft-explanation", c.explanation));
+      for (const wtext of c.warnings || []) {
+        note.appendChild(el("p", "notice error", wtext));
+      }
+      main.appendChild(note);
+    }
+    if (view.require_gui) {
+      main.appendChild(
+        el(
+          "p",
+          "caption",
+          "This machine requires GUI approval for anything above zero-grant — approving here is that approval, and it is recorded."
+        )
+      );
+    }
+
+    const form = el("form", "edit-form");
+    form.addEventListener("submit", (ev) => ev.preventDefault());
+    field(form, "name", "name", c.draftName || view.suggested_name || "", "lowercase letters, digits and hyphens; names the box everywhere");
+    specFormFields(form, c.draft || {}, view, null);
+
+    // The first process — the thing the box exists to run, started in the
+    // same create job once the box is up. It is not a grant (it runs under
+    // the approved policy above, exactly as the Processes panel would run
+    // it), so it sits on the form and never in the summary or the digest.
+    const proc = c.proc || (c.proc = { name: "", command: "", port: "" });
+    form.appendChild(el("span", "field-label", "first process (optional) — started after the boot, under the policy above"));
+    field(form, "process name", "procname", proc.name, "lowercase letters, digits and hyphens");
+    field(form, "process command", "proccmd", proc.command, "guest shell command, run in /app");
+    field(form, "process ready port", "procport", proc.port, "the port it listens on — put it in the forwarded ports above if this machine must reach it");
+
+    const err = el("p", "notice error");
+    form.appendChild(err);
+
+    const bar = el("div", "actions");
+    if (assistOK) {
+      bar.appendChild(
+        button("Describe it instead", "btn", () => {
+          c.mode = "describe";
+          render();
+        })
+      );
+    }
+    bar.appendChild(
+      button("Preview the policy", "btn", () => {
+        let draft;
+        try {
+          // elements.namedItem, not form.name: "name" is a property of
+          // HTMLFormElement itself, so form.name is the form's own name
+          // attribute and never the field the user typed into.
+          const nameInput = form.elements.namedItem("name");
+          draft = buildDraftSpec(form, (nameInput ? nameInput.value : "").trim());
+        } catch (ex) {
+          err.textContent = String(ex.message || ex);
+          return;
+        }
+        const wild = wildcardIn(draft.allow_hosts);
+        if (wild) {
+          err.textContent = 'wildcard host "' + wild + '" — the firewall cannot enforce one; list exact hostnames';
+          return;
+        }
+        // The first process, read back like every spec field. Empty means
+        // none; a half-filled one is refused here, before the summary.
+        const pn = form.elements.namedItem("procname").value.trim();
+        const pc = form.elements.namedItem("proccmd").value.trim();
+        const pp = form.elements.namedItem("procport").value.trim();
+        c.proc = { name: pn, command: pc, port: pp };
+        c.procSend = null;
+        if (pn || pc || pp) {
+          if (!pn || !pc) {
+            err.textContent = "the first process needs both a name and a command — clear both fields to start without one";
+            return;
+          }
+          let port = 0;
+          if (pp !== "") {
+            port = parseInt(pp, 10);
+            if (isNaN(port) || port < 1 || port > 65535) {
+              err.textContent = "the process ready port must be a port number";
+              return;
+            }
+          }
+          c.procSend = { name: pn, command: pc, ready_port: port };
+        }
+        apiPost("/api/new/preview", { spec: draft })
+          .then((r) => r.json().then((body) => ({ ok: r.ok, body })))
+          .then(({ ok, body }) => {
+            if (!ok) {
+              err.textContent = body.error + (body.hint ? " — " + body.hint : "");
+              return;
+            }
+            c.plan = body;
+            c.draft = draft;
+            c.draftName = draft.name;
+            render();
+          })
+          .catch((ex) => (err.textContent = String(ex)));
       })
     );
+    main.appendChild(form);
+    main.appendChild(bar);
+  };
+
+  // The describe pane — the agent-led way in (M9). The operator says what
+  // the sandbox is for; their own Claude Code CLI drafts the policy with
+  // no tools and no sight of the machine. The draft only prefills the
+  // manual form: Claude composes, the human approves, and the ceremony
+  // between them is the unchanged preview/create pair.
+  const renderDescribe = (c) => {
+    main.appendChild(
+      el(
+        "p",
+        "caption",
+        "Say what the sandbox is for — including the process it should run, if any. Claude drafts the process first and derives a least-privilege policy from what it needs (its packages, its hosts, its port among the forwarded ports) — it has no tools and has not seen your files. The draft fills the form for your review, and you approve the exact summary before anything boots. The process starts in the same go, right after the boot."
+      )
+    );
+    const area = el("textarea", "assist-input describe-input");
+    area.rows = 4;
+    area.placeholder =
+      "e.g. a python box that runs a dev server on port 8000 which I can open from this machine, needs the requests package, and can call api.example.com";
+    area.value = c.describeDraft || "";
+    area.addEventListener("input", () => {
+      c.describeDraft = area.value;
+    });
+    main.appendChild(area);
+    const err = el("p", "notice error");
+    main.appendChild(err);
+    const bar = el("div", "actions");
+    const go = button("Draft the policy with Claude", "btn", () => {
+      const text = area.value.trim();
+      if (!text) {
+        err.textContent = "describe the sandbox first";
+        return;
+      }
+      err.textContent = "";
+      runJob("(new)", "compose", "/api/new/assist", { description: text });
+    });
+    if (state.job && state.job.verb === "compose" && !state.job.done) {
+      go.disabled = true;
+      go.title = "a draft is already running";
+    }
+    bar.appendChild(go);
+    bar.appendChild(
+      button("Configure manually instead", "btn", () => {
+        c.mode = "form";
+        render();
+      })
+    );
+    main.appendChild(bar);
+  };
+
+  // The review step: the exact summary this start will enforce, the
+  // terminal command that boots the same policy, and a Create button that
+  // unlocks only once the summary has been read to its end.
+  const renderCreateReview = () => {
+    const c = state.create;
+    const p = c.plan;
+    main.appendChild(el("h3", "", "Approve this policy"));
+    if (p.zero_grant) {
+      main.appendChild(
+        el("p", "notice", "Zero-grant — no network, no secrets, no host directory, no persistence. There is nothing here to grant away.")
+      );
+    } else {
+      main.appendChild(
+        el("p", "review-count review-widens", "This policy grants the box reach it would not otherwise have — read every line.")
+      );
+    }
+    main.appendChild(el("p", "caption", "The exact summary this session will enforce:"));
+    const pre = el("pre", "policy-pre ap-summary", p.summary);
+    main.appendChild(pre);
+
+    // The first process, stated next to the summary and never inside it: it
+    // is not a grant — it runs under the policy above, exactly as a process
+    // started from the box's page would.
+    if (c.procSend) {
+      const note = el("div", "draft-note");
+      note.appendChild(el("p", "caption", "After the boot, this box starts one process (not a grant — it runs under the policy above):"));
+      note.appendChild(el("pre", "clone-pre", c.procSend.name + ": $ " + c.procSend.command));
+      if (
+        c.procSend.ready_port > 0 &&
+        !((c.draft && c.draft.forward_ports) || []).includes(c.procSend.ready_port)
+      ) {
+        note.appendChild(
+          el("p", "notice error",
+            "the process listens on port " + c.procSend.ready_port +
+            ", but this policy does not forward that port — the process will run, and this machine will not reach it. Go back and add the port to the forwarded ports if you need it.")
+        );
+      }
+      main.appendChild(note);
+    }
+
+    main.appendChild(el("p", "caption", "The same policy from a terminal:"));
+    const cmdRow = el("div", "cmd-row");
+    cmdRow.appendChild(el("pre", "clone-pre", p.start_command));
+    cmdRow.appendChild(copyButton(p.start_command));
+    main.appendChild(cmdRow);
+
+    const err = el("p", "notice error");
+    main.appendChild(err);
+
+    const bar = el("div", "actions");
+    bar.appendChild(
+      button("Back to the form", "btn", () => {
+        c.plan = null;
+        render();
+      })
+    );
+    const create = button("Approve and create", "btn btn-danger", () => {
+      create.disabled = true;
+      const body = { spec: c.draft, digest: p.digest };
+      if (c.procSend) body.process = c.procSend;
+      apiPost("/api/new/create", body)
+        .then((r) => r.json().then((body) => ({ status: r.status, body })))
+        .then(({ status, body }) => {
+          if (status === 202 || status === 409) {
+            state.job = { id: body.job_id, sessionName: c.draft.name, verb: "create", note: "", done: false };
+            render();
+            pollJob(body.job_id);
+          } else {
+            create.disabled = false;
+            err.textContent = body.error + (body.hint ? " — " + body.hint : "");
+          }
+        })
+        .catch((ex) => {
+          create.disabled = false;
+          err.textContent = String(ex);
+        });
+    });
+    // The same unlock the approval pane uses, for the same reason: a
+    // summary nobody scrolled is a summary nobody approved. A zero-grant
+    // policy has nothing to read, so it needs no gate.
+    if (!p.zero_grant) {
+      const unlockIfRead = () => {
+        if (pre.scrollHeight - pre.scrollTop - pre.clientHeight < 4) {
+          create.disabled = false;
+          create.title = "";
+        }
+      };
+      create.disabled = true;
+      create.title = "scroll the summary to the end first";
+      pre.addEventListener("scroll", unlockIfRead);
+      setTimeout(unlockIfRead, 0); // short summaries need no scroll
+    }
+    bar.appendChild(create);
     main.appendChild(bar);
   };
 
@@ -1245,17 +1995,24 @@
     const h = location.hash || "#/";
     const editMatch = h.match(/^#\/s\/(.+)\/edit$/);
     const m = h.match(/^#\/s\/([^/]+)$/);
-    if (editMatch) {
+    if (h === "#/new") {
+      state.detail = null;
+      state.edit = null;
+      if (!state.create) loadCreate();
+    } else if (editMatch) {
       const name = decodeURIComponent(editMatch[1]);
       state.detail = null;
+      state.create = null;
       if (!state.edit || state.edit.name !== name) loadEdit(name);
     } else if (m) {
       const name = decodeURIComponent(m[1]);
       state.edit = null;
+      state.create = null;
       if (!state.detail || state.detail.name !== name) loadDetail(name);
     } else {
       state.detail = null;
       state.edit = null;
+      state.create = null;
     }
     render();
   };
@@ -1263,7 +2020,9 @@
 
   const render = () => {
     renderHeader();
-    if (state.edit) {
+    if (state.create) {
+      renderCreate();
+    } else if (state.edit) {
       renderEdit();
     } else if (state.detail) {
       renderDetail();

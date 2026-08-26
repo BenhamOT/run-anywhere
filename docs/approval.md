@@ -91,7 +91,26 @@ agent could make such a repo file in a repo that it was given.
   tool while the human makes the decision, and the client's own timeout
   would then cancel the call. The tool description says this, because the
   model reads it.
-- GUI: shows and decides, never composes. See `docs/uiserver.md`.
+- GUI: shows and decides the requests that agents raise, and never
+  composes one of those. What it does compose (M8) is a policy of the
+  human's own, in its "new sandbox" form — a different thing, and the
+  reason it is safe is the composer: an agent's proposal read by a human,
+  against a human's own policy read by that same human. With
+  `require_gui` on, such a start still needs a record, so the window
+  files one and decides it in the same action, and the start spends it.
+  That keeps a GUI-composed start as auditable afterwards as an
+  agent-raised one; it grants nothing, because the human is already
+  present by construction. See `docs/uiserver.md`.
+- GUI, agent-led (M9): the window also carries proposals that Claude
+  composes — a draft policy on the new-sandbox screen, and policy-change
+  requests from assist runs. Each proposal is data that fills a form.
+  The human decides through the same ceremonies as before: the verbatim
+  summary with the scroll-to-end gate for a new box, and the M4 edit
+  ceremony (diff, verbatim `RenderUpdate` behind the same scroll-to-end
+  gate, recomputed `UpdateDigest`) for a change. Here the composer and
+  the approver are
+  different parties by construction, which is what the composer rule
+  asks for. See `docs/uiserver.md`.
 
 ## What this gives, honestly
 

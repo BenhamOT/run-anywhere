@@ -33,15 +33,50 @@ type jobState struct {
 	// button.
 	Note   string `json:"note,omitempty"`
 	Source string `json:"source"`
+	// Transcript is line-by-line progress for verbs that produce it (the
+	// assist verb streams Claude's work here). Capped; the oldest lines
+	// drop first and TranscriptTruncated says so.
+	Transcript          []string `json:"transcript,omitempty"`
+	TranscriptTruncated bool     `json:"transcript_truncated,omitempty"`
+	// Result is a verb's structured outcome, set once at completion and
+	// never mutated after — a compose job carries its spec draft here, an
+	// assist job its policy-change request. It is DATA for the browser to
+	// display and prefill forms with; nothing server-side acts on it.
+	Result any `json:"result,omitempty"`
 }
+
+const (
+	// transcriptMaxLines bounds a job's memory: a runaway run keeps the
+	// newest lines, which are the ones that say what it is doing now.
+	transcriptMaxLines = 500
+	// transcriptMaxLineRunes bounds one line; a tool result pasted whole
+	// belongs in the session log, not the job record.
+	transcriptMaxLineRunes = 2000
+)
 
 // jobTimeouts bound each verb's server-side run. Pause and stop carry the
 // session layer's own deadlines inside them; resume may boot a whole VM.
 var jobTimeouts = map[string]time.Duration{
-	"pause":   3 * time.Minute,
+	"pause": 3 * time.Minute,
+	// create boots a fresh VM and provisions a runtime; the first boot on a
+	// machine downloads the guest base image (~600 MB on vz), which is what
+	// session.Start's own 15-minute default is sized for. This bound sits
+	// above it, so the session layer's message is what a slow boot produces,
+	// not a job timeout that says less.
+	"create":  20 * time.Minute,
 	"resume":  10 * time.Minute,
 	"stop":    3 * time.Minute,
 	"destroy": 5 * time.Minute,
+	// assist and compose run a whole agentic loop; the newer Claude CLI
+	// has no --max-turns flag, so this timeout is the bound on a runaway
+	// run.
+	"assist":  15 * time.Minute,
+	"compose": 15 * time.Minute,
+	// The process verbs carry the session client's own deadlines inside
+	// them (3–4 m); these add slack, never a tighter squeeze.
+	"process start":   5 * time.Minute,
+	"process stop":    4 * time.Minute,
+	"process restart": 5 * time.Minute,
 }
 
 type jobRunner struct {
@@ -64,10 +99,12 @@ type errJobRunning struct{ id string }
 
 func (e errJobRunning) Error() string { return "a job is already running for this session" }
 
-// start begins verb for sessionName. waitingNote, when non-nil, is
-// published into the job while fn is still running — first at 2s, then
-// every second with a growing clock.
-func (j *jobRunner) start(sessionName, verb string, fn func(ctx context.Context) error) (string, error) {
+// start begins verb for sessionName. fn gets an emit callback that appends
+// one line to the job's transcript; verbs with nothing to stream ignore it.
+// A non-nil result from fn lands on the job record for the browser. The
+// waiting note is published into the job while fn is still running —
+// first at 2s, then every second with a growing clock.
+func (j *jobRunner) start(sessionName, verb string, fn func(ctx context.Context, emit func(string)) (any, error)) (string, error) {
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	if id, busy := j.active[sessionName]; busy {
@@ -85,6 +122,21 @@ func (j *jobRunner) start(sessionName, verb string, fn func(ctx context.Context)
 	j.byID[id] = job
 	j.active[sessionName] = id
 
+	emit := func(line string) {
+		line = truncateRunes(line, transcriptMaxLineRunes)
+		j.mu.Lock()
+		defer j.mu.Unlock()
+		if job.Done {
+			return
+		}
+		if len(job.Transcript) >= transcriptMaxLines {
+			job.Transcript = append(job.Transcript[1:len(job.Transcript):len(job.Transcript)], line)
+			job.TranscriptTruncated = true
+			return
+		}
+		job.Transcript = append(job.Transcript, line)
+	}
+
 	timeout := jobTimeouts[verb]
 	if timeout == 0 {
 		timeout = 5 * time.Minute
@@ -97,12 +149,19 @@ func (j *jobRunner) start(sessionName, verb string, fn func(ctx context.Context)
 	go func() {
 		defer close(done)
 		defer cancel()
-		err := fn(ctx)
+		result, err := fn(ctx, emit)
 		j.mu.Lock()
 		defer j.mu.Unlock()
 		job.Done = true
 		job.Note = ""
 		delete(j.active, sessionName)
+		// Result is set exactly once, under the lock, and the value is
+		// never mutated after — get()'s shallow copy stays race-free. A
+		// failed run may still carry one (Claude's report of what the
+		// policy blocked arrives with the block itself).
+		if result != nil {
+			job.Result = result
+		}
 		if err != nil {
 			job.Error = err.Error()
 			job.Kind, job.Hint = classifyJobError(verb, err, ctx)
@@ -144,6 +203,8 @@ func waitingNote(verb string, elapsed time.Duration) string {
 		return fmt.Sprintf("still waiting after %s — this box may be running a command. Pause takes the exec queue, which is one deep.", elapsed)
 	case "resume":
 		return fmt.Sprintf("still working after %s — a stopped environment boots a fresh VM, which takes a moment.", elapsed)
+	case "create":
+		return fmt.Sprintf("still working after %s — a new box boots a VM, and the first one on this machine downloads the guest image.", elapsed)
 	default:
 		return fmt.Sprintf("still working after %s.", elapsed)
 	}
@@ -170,7 +231,11 @@ func (j *jobRunner) get(id string) (jobState, bool) {
 	if !ok {
 		return jobState{}, false
 	}
-	return *job, true
+	cp := *job
+	// The transcript is a slice; the copy must own its own backing array or
+	// a later emit could write under a reader's feet.
+	cp.Transcript = append([]string(nil), job.Transcript...)
+	return cp, true
 }
 
 // sweepLocked drops finished jobs older than an hour; the map stays small

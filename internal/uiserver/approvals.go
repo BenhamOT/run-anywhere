@@ -1,8 +1,13 @@
 package uiserver
 
 // The approval queue's GUI: the window an agent cannot compose into. The
-// UI displays and decides; it never composes a request — requests come
-// only from `sandbox approval request` and the MCP request_approval tool.
+// pane displays and decides; it never composes one of these requests —
+// they come only from `sandbox approval request` and the MCP
+// request_approval tool. (The M8 composer writes a record of its own when
+// approval.require_gui is set, for a policy the human wrote in this
+// window and approved here — see ops.go's recordGUIApproval. That is a
+// human's own policy, not an agent's proposal, and it never appears in
+// this pane awaiting a decision.)
 //
 // What this buys, stated honestly (docs/approval.md carries the full
 // version): a summary rendered here cannot be paraphrased, truncated or

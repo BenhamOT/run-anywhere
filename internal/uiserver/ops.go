@@ -2,8 +2,11 @@ package uiserver
 
 import (
 	"context"
+	"encoding/json"
 	"io"
+	"os"
 
+	"runanywhere/internal/approval/queue"
 	"runanywhere/internal/secrets"
 	"runanywhere/internal/session"
 )
@@ -51,6 +54,31 @@ type sessions interface {
 	// policy and restart it under that policy, via session.Update — the
 	// only caller allowed to re-bind a durable disk to a new digest.
 	Update(ctx context.Context, spec session.Spec) (*session.State, error)
+
+	// Create is M8's: boot a NEW session under a policy the human composed
+	// AND approved in this window — the GUI face of the CLI's interactive
+	// `sandbox start`. It carries the same obligation as Update: the
+	// summary is Spec.Render() verbatim, and the digest is recomputed
+	// server-side from the spec that will actually boot. See create.go.
+	// Progress receives the boot log, which the job streams to the browser.
+	Create(ctx context.Context, spec session.Spec, progress io.Writer) error
+
+	// The managed-process verbs — M7's deliberate additions, so the human
+	// can run a process without an agent in the loop. A managed process is
+	// not a grant: it runs what the session's approved policy already
+	// permits, with a name, a log, and an off switch. Note what is absent:
+	// there is still no Exec and no file method, and nothing here can arm
+	// autostart — the UI never sends ConfirmAutostart, so the daemon's
+	// gate cannot even be reached from this surface.
+
+	// StartProcess launches a process, or restores a recorded one by name
+	// when opts.Command is empty.
+	StartProcess(ctx context.Context, name, process string, opts session.ProcessOptions) error
+	// StopProcess takes a managed process down, deliberately.
+	StopProcess(ctx context.Context, name, process string) error
+	// RestartProcess stops and starts one as a single op — the apply step
+	// after the code or the record changed.
+	RestartProcess(ctx context.Context, name, process string) error
 }
 
 // diskOps is the real seam, rooted at the session state root. The name is
@@ -83,6 +111,18 @@ func (d diskOps) Stop(ctx context.Context, name string) error { return session.S
 func (d diskOps) Destroy(ctx context.Context, name string) error {
 	return session.Destroy(ctx, d.root, name)
 }
+func (d diskOps) StartProcess(ctx context.Context, name, process string, opts session.ProcessOptions) error {
+	_, err := session.StartProcess(ctx, d.root, name, process, opts)
+	return err
+}
+func (d diskOps) StopProcess(ctx context.Context, name, process string) error {
+	_, err := session.StopProcess(ctx, d.root, name, process)
+	return err
+}
+func (d diskOps) RestartProcess(ctx context.Context, name, process string) error {
+	_, err := session.RestartProcess(ctx, d.root, name, process)
+	return err
+}
 func (d diskOps) Update(ctx context.Context, spec session.Spec) (*session.State, error) {
 	// A boot resolves secrets afresh, and the new policy may name
 	// different ones than the old.
@@ -96,4 +136,63 @@ func (d diskOps) Update(ctx context.Context, spec session.Spec) (*session.State,
 		SecretValues: secretValues,
 		Progress:     io.Discard,
 	})
+}
+
+func (d diskOps) Create(ctx context.Context, spec session.Spec, progress io.Writer) error {
+	secretValues, err := session.ResolveSecrets(secrets.NewStore(), spec.AppID(), spec.EffectiveSecretNames())
+	if err != nil {
+		return err
+	}
+	// On a machine with approval.require_gui set, session.Start demands a
+	// queue record for anything above zero-grant. This window IS what that
+	// setting asks for — the policy was composed here and its rendered
+	// summary was approved here — so the record is filed and decided from
+	// this surface and then spent by the start below. It is not a way
+	// around the gate: one human action produces both halves, and the
+	// record is what makes a GUI-composed start as auditable afterwards as
+	// an agent-raised one.
+	if !spec.ZeroGrant() && queue.RequireGUI() {
+		if err := recordGUIApproval(spec); err != nil {
+			return err
+		}
+	}
+	_, err = session.Start(ctx, session.StartOptions{
+		Root:         d.root,
+		Spec:         spec,
+		SecretValues: secretValues,
+		Progress:     progress,
+		// The human approved this exact rendering in this window one
+		// request ago — the GUI counterpart of the CLI's TTY y/N, which
+		// likewise passes the spec's own digest. What keeps it a ceremony
+		// rather than a rubber stamp is upstream: handleCreate recomputes
+		// this digest from the submitted spec and refuses anything but the
+		// policy the preview displayed.
+		Approved: spec.Digest(),
+	})
+	return err
+}
+
+// recordGUIApproval files the human's yes as a durable queue record and
+// decides it, so a start composed in this window leaves the same evidence
+// an agent-raised one does. Honest about what it is: a record is evidence
+// of human presence, never proof — this uid can write one either way.
+func recordGUIApproval(spec session.Spec) error {
+	store, err := queue.Open("")
+	if err != nil {
+		return err
+	}
+	raw, err := json.Marshal(spec)
+	if err != nil {
+		return err
+	}
+	rec, err := store.Request(queue.KindStart, raw, spec.Digest(), spec.Render(), queue.Requester{
+		PID: os.Getpid(),
+		// Self-reported, like every requester field — and true here.
+		Client: "runanywhere ui (composed in the window)",
+	})
+	if err != nil {
+		return err
+	}
+	_, err = store.Decide(rec.ID, true, "gui", "")
+	return err
 }

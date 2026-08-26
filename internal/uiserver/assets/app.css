@@ -161,6 +161,10 @@ pre {
 .btn-danger { border-color: #5a2320; color: var(--danger); }
 .btn-danger:hover:not(:disabled) { border-color: var(--danger); }
 .btn-small { padding: 0.15rem 0.55rem; font-size: 0.75rem; }
+/* An <a> styled as a button: the composer is a route, not a POST, so it
+   stays a link that middle-click and the back button both understand. */
+.btn-link { text-decoration: none; display: inline-block; }
+.list-actions { margin: 0 0 0.9rem; }
 
 /* jobs */
 .job {
@@ -179,9 +183,44 @@ pre {
 .job-verb { font-weight: 600; }
 .job-note { color: var(--muted); }
 .job-err-text { flex-basis: 100%; }
+.job-transcript {
+  flex-basis: 100%;
+  max-height: 18rem;
+  overflow-y: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+/* the assist pane */
+.assist-input {
+  width: 100%;
+  box-sizing: border-box;
+  background: #0c1014;
+  border: 1px solid var(--line);
+  color: var(--text);
+  border-radius: 6px;
+  padding: 0.4rem 0.6rem;
+  font-family: inherit;
+  font-size: 0.88rem;
+  resize: vertical;
+}
 
 /* processes */
 .proc-list { display: flex; flex-direction: column; gap: 0.3rem; margin-top: 0.4rem; }
+.proc-actions { display: inline-flex; gap: 0.3rem; margin-left: auto; }
+.proc-form { display: flex; gap: 0.4rem; flex-wrap: wrap; margin-top: 0.3rem; }
+.proc-input {
+  background: #0c1014;
+  border: 1px solid var(--line);
+  color: var(--text);
+  border-radius: 6px;
+  padding: 0.35rem 0.55rem;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 0.82rem;
+}
+.proc-in-name { flex: 1 1 8rem; min-width: 6rem; }
+.proc-in-cmd { flex: 3 1 16rem; min-width: 12rem; }
+.proc-in-port { flex: 1 1 7rem; min-width: 6rem; }
 .proc { display: flex; gap: 0.6rem; align-items: baseline; flex-wrap: wrap; font-size: 0.85rem; }
 .proc-recorded { opacity: 0.65; }
 .proc-name { font-weight: 600; }
@@ -262,3 +301,25 @@ pre {
 .ap-summary { max-height: 14rem; overflow-y: auto; }
 .chip-more { color: var(--accent); border-color: var(--accent); margin-left: 0.4rem; }
 .chip-warn { color: var(--warn); border-color: var(--warn); margin-left: 0.4rem; }
+
+/* the agent-led composer (M9) and policy-change requests */
+.describe-input { min-height: 5rem; }
+.draft-note {
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  padding: 0.4rem 0.6rem;
+  margin: 0.6rem 0;
+}
+.draft-explanation {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 10rem;
+  overflow-y: auto;
+  font-size: 0.8rem;
+  color: var(--muted);
+}
+.request-card { border-color: var(--warn); margin-bottom: 1rem; }
+.request-note { color: var(--warn); }
+
+/* process reachability (the forwarded-ports story, stated in place) */
+.proc-unreachable { color: var(--warn); }

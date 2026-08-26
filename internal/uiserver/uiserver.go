@@ -159,6 +159,9 @@ type Server struct {
 	// ops is the seam onto internal/session — the type-enforced scope of
 	// what this server can do to a box. Tests swap in a fake.
 	ops sessions
+	// assist runs the operator's own Claude Code CLI against a session's
+	// MCP surface — see assist.go. Tests swap in a fake.
+	assist assistRunner
 	// jobs runs the lifecycle verbs server-side, one per session at a
 	// time, on contexts the browser tab cannot cancel.
 	jobs *jobRunner
@@ -225,6 +228,7 @@ func New(version string, logw io.Writer, opts Options) (*Server, error) {
 		bootstrap: randomHex(),
 		now:       time.Now,
 		ops:       diskOps{root: root},
+		assist:    newClaudeCLI(root),
 	}
 	s.mu.Lock()
 	s.bootstrapExp = s.now().Add(bootstrapTTL)
@@ -420,6 +424,30 @@ func (s *Server) buildHandler() http.Handler {
 	// composes a request.
 	s.route(mux, http.MethodGet, "/api/approvals", s.handleApprovals)
 	s.route(mux, http.MethodPost, "/api/approvals/{id}/decision", s.handleDecision)
+	// M6: assist — the operator describes a process, the server runs the
+	// operator's own Claude Code CLI, and Claude sets the process up through
+	// the runanywhere MCP tools, under the already-approved policy.
+	s.route(mux, http.MethodPost, "/api/sessions/{name}/assist", s.named(s.handleAssist))
+	// M7: manual process control — the same verbs the CLI and MCP already
+	// serve, for the human directly. A managed process is not a grant; see
+	// processes.go for the scope statement.
+	s.route(mux, http.MethodPost, "/api/sessions/{name}/processes", s.named(s.handleProcessStart))
+	s.route(mux, http.MethodPost, "/api/sessions/{name}/processes/{proc}/stop", s.named(s.handleProcessStop))
+	s.route(mux, http.MethodPost, "/api/sessions/{name}/processes/{proc}/restart", s.named(s.handleProcessRestart))
+	// M8: composing a new sandbox. The same three-step shape as the M4
+	// editor — vocabulary, then a preview that boots nothing, then an apply
+	// that recomputes the digest of what the preview showed. The human is
+	// the composer here, which is what makes a composer in this window
+	// legitimate; create.go states the ceremony that goes with it.
+	s.route(mux, http.MethodGet, "/api/new", s.handleNew)
+	s.route(mux, http.MethodPost, "/api/new/preview", s.handlePlan)
+	s.route(mux, http.MethodPost, "/api/new/create", s.handleCreate)
+	// M9: the agent-led composer. Claude DRAFTS a policy from the
+	// operator's description; the draft prefills the form above and rides
+	// the same preview/create ceremony — the composer and the approver are
+	// different parties, which is the rule the M8 comment is really about.
+	// The run has no tools (see compose.go), and nothing boots from it.
+	s.route(mux, http.MethodPost, "/api/new/assist", s.handleComposeNew)
 	// Everything else is the same empty 404 as every guard rejection.
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) { reject(w) })
 	s.mux = mux
@@ -597,17 +625,30 @@ func (s *Server) asset(name, contentType string) http.HandlerFunc {
 // metaView answers GET /api/meta. Source is "disk" — the field every JSON
 // response carries, saying whether answering touched a daemon socket.
 type metaView struct {
-	Version string `json:"version"`
-	Root    string `json:"root"`
-	PollMS  int64  `json:"poll_ms"`
-	Source  string `json:"source"`
+	Version string     `json:"version"`
+	Root    string     `json:"root"`
+	PollMS  int64      `json:"poll_ms"`
+	Assist  assistMeta `json:"assist"`
+	Source  string     `json:"source"`
+}
+
+// assistMeta is the assist pane's feature detection: a PATH lookup of the
+// Claude CLI — disk only, so the page's polling stays invisible to daemons.
+type assistMeta struct {
+	Available bool   `json:"available"`
+	Reason    string `json:"reason,omitempty"`
 }
 
 func (s *Server) handleMeta(w http.ResponseWriter, r *http.Request) {
+	assist := assistMeta{Available: true}
+	if err := s.assist.Available(); err != nil {
+		assist = assistMeta{Available: false, Reason: err.Error()}
+	}
 	writeJSON(w, http.StatusOK, metaView{
 		Version: s.version,
 		Root:    s.root,
 		PollMS:  s.poll.Milliseconds(),
+		Assist:  assist,
 		Source:  "disk",
 	})
 }

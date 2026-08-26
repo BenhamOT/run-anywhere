@@ -144,7 +144,7 @@ func TestUpdateRecomputesDigest(t *testing.T) {
 
 	next := prev
 	next.AllowHosts = []string{"api.anthropic.com"}
-	body := fmt.Sprintf(`{"spec":%s,"update_digest":"sha256:forged","confirm_name":"box"}`,
+	body := fmt.Sprintf(`{"spec":%s,"update_digest":"sha256:forged"}`,
 		specJSON(t, next))
 	var apiErr apiError
 	if code := postJSON(t, s, hp, "/api/sessions/box/update", body, &apiErr); code != http.StatusConflict {
@@ -154,17 +154,6 @@ func TestUpdateRecomputesDigest(t *testing.T) {
 		if strings.HasPrefix(call, "Update") {
 			t.Fatal("a forged digest reached session.Update")
 		}
-	}
-
-	// Wrong confirm name refuses before anything else.
-	nextCanon := next
-	if err := nextCanon.Validate(); err != nil {
-		t.Fatal(err)
-	}
-	body = fmt.Sprintf(`{"spec":%s,"update_digest":%q,"confirm_name":"nope"}`,
-		specJSON(t, next), nextCanon.UpdateDigest(prev))
-	if code := postJSON(t, s, hp, "/api/sessions/box/update", body, &apiErr); code != http.StatusBadRequest {
-		t.Fatalf("wrong confirm: %d, want 400", code)
 	}
 }
 
@@ -227,7 +216,7 @@ func TestUpdateAgainstRealDaemon(t *testing.T) {
 	// transition (202, not 409), and the update actually took the box down
 	// to re-bind it (the stop-for-update). session/update_test.go covers
 	// the full re-bind against the fake backend.
-	body := fmt.Sprintf(`{"spec":%s,"update_digest":%q,"confirm_name":"editable"}`,
+	body := fmt.Sprintf(`{"spec":%s,"update_digest":%q}`,
 		specJSON(t, next), preview.UpdateDigest)
 	var accepted jobAccepted
 	if code := postJSON(t, s, hp, "/api/sessions/editable/update", body, &accepted); code != http.StatusAccepted {

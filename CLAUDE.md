@@ -163,7 +163,7 @@ that it will run code that you have not read.
   and the code quotes them into install commands that RunAnywhere wrote —
   no hidden flags, no shell syntax.
 
-## Build order and current status (updated 2026-08-09)
+## Build order and current status (updated 2026-08-26)
 
 The project is a working end-to-end agent sandbox on macOS and Linux. The
 per-package documents in `docs/` are the detailed source of truth — keep
@@ -468,7 +468,179 @@ section, and this is intentional).
     now refuses secret names, `SetEnv`, and `RepoDir` values that cannot
     render safely (control/invisible characters, bidi overrides,
     non-clean paths).
-12. ⬜ Windows backend; then prepared base images for each stack,
+12. ✅ The assist pane — ask Claude to start a process from the UI
+    (2026-08-11): `POST /api/sessions/{name}/assist` plus the "Ask Claude
+    to start a process" pane on the detail view. The operator describes a
+    long-running process in words. The server runs the operator's own
+    Claude Code CLI (`claude -p`, stream-json output, the prompt on
+    stdin, cwd a fresh temp dir) as a job — one for each session, a 15 m
+    timeout as the runaway bound (the newer CLI dropped `--max-turns`),
+    and a live transcript on the job record (capped at 500 lines), which
+    the job banner renders like each other untrusted string. Claude does
+    the work through the runanywhere MCP server: this same binary, loaded
+    with `--strict-mcp-config` so no other MCP server loads, a fixed tool
+    allowlist (process verbs, exec, reads — the policy-composing tools
+    are off the list, and `TestAssistAllowlistIsMCPOnly` pins it),
+    built-in host tools disallowed, and `RUNANYWHERE_SESSION_ROOT` in the
+    MCP server's env so both surfaces see one root. RunAnywhere stays
+    keyless and LLM-free in itself: no API call, no key — the CLI brings
+    the operator's own authentication, and with no CLI on PATH the pane
+    says so and nothing else changes (`/api/meta` reports
+    `assist.available` from a PATH lookup, disk only). Nothing on this
+    path can widen a policy: the allowed tools act through the daemon
+    under the approved policy, so the route is the one deliberate
+    exception to "no exec route" — the `sessions` seam gained no method,
+    and the pinned route list grew deliberately. The honest limits are in
+    `docs/uiserver.md`: the allowlist is legibility, not the boundary
+    (the approved policy is); the MCP server cannot scope tools to one
+    session, so the prompt — not a mechanism — says "stay on this
+    session"; and the CLI runs as the operator's uid with the operator's
+    Claude configuration. Verified end to end against the real CLI
+    (2.1.226) with a fixture session. Claude Desktop was considered and
+    rejected: it has no programmatic invocation surface; the CLI's `-p`
+    mode is exactly that.
+13. ✅ Manual process control in the UI (2026-08-16): the Processes panel
+    is no longer display-only. Three routes —
+    `POST /api/sessions/{name}/processes` (start a new process, or
+    restore a recorded one by name),
+    `…/processes/{proc}/stop`, `…/processes/{proc}/restart` — as jobs,
+    through three new `sessions`-seam methods onto
+    `session.StartProcess`/`StopProcess`/`RestartProcess`. The panel got
+    per-process start/restart/stop switches and a start-a-new-process
+    form (name, guest shell command, optional ready port). A managed
+    process is not a grant, which is what makes this the right scope for
+    the human's window; the daemon enforces the approved policy and its
+    refusals show in the job banner verbatim. Autostart cannot be armed
+    from this surface at all: the form does not offer it, the handlers
+    never send `ConfirmAutostart`, and start-by-name passes `Autostart`
+    nil (`TestProcessStartCannotArmAutostart` pins it — a crafted body
+    with autostart fields changes nothing). The route-pinning test grew
+    the three patterns, and its banned-words check got one exact-pattern
+    exemption, because `…/restart` necessarily carries "start". The seam
+    still has no Exec and no file method.
+14. ✅ Composing a new sandbox in the UI (2026-08-17): the window can now
+    make a box, not only see and control the ones that exist. Three routes
+    — `GET /api/new` (the vocabularies plus the first free `box-N`),
+    `POST /api/new/preview` (`approval.Make`: the summary, the digest, and
+    the `sandbox start` command that boots the same policy from a
+    terminal), `POST /api/new/create` (`session.Start` as a job) — plus
+    one seam method, `Create`. It is the M4 editor's shape, and it rests
+    on the same argument: **what made "no start route" right was never the
+    verb but the composer.** An approval screen composed and approved by
+    the same party is not an approval — which is true of an agent and
+    false of the human at this window, who is typing the hosts in
+    themselves. So the ceremony is kept whole rather than the route
+    refused: the summary is `Spec.Render()` verbatim, Approve unlocks only
+    after the summary is scrolled to its end (the approval pane's rule,
+    skipped for a zero-grant policy, which has nothing to read), the apply
+    step echoes the digest the preview displayed, and the server
+    recomputes it from the spec it is about to boot and refuses a
+    mismatch. `Approved` on the way into `session.Start` is that
+    recomputed digest — the GUI counterpart of the CLI's TTY y/N, which
+    passes the spec's own digest for the same reason. Every refusal
+    (invalid name, wildcard host, unknown runtime, a repo dir that is not
+    there, a name the machine already has) fires on BOTH routes and before
+    anything renders, per the "a refusal belongs before the approval
+    screen" invariant. The boot log streams into the job transcript,
+    because a first boot downloads the guest image and silence for six
+    minutes reads as a hang. Two deliberate limits: no github.com fetch (a
+    repo dir is a grant, so it must be a resolved path before the human
+    reads it, and the preview route may not touch the network — the CLI
+    still fetches and prints the path this form takes), and no name reuse
+    (that is `resume` or `update`, each with its own approval story). On a
+    machine with `approval.require_gui`, `Create` files the queue record
+    and decides it from this window, then `Start` spends it — one human
+    action producing both halves, which keeps a GUI-composed start as
+    auditable afterwards as an agent-raised one. The route-pinning test
+    grew the three patterns; the banned-words list is untouched, because
+    none of them carries one.
+15. ✅ Agent-led composition in the UI (2026-08-18) — the describe-first
+    new-sandbox flow plus policy-change requests from assist runs. The
+    operator can now say what they want in words on both composing
+    surfaces, and Claude proposes; the human still approves everything,
+    through the ceremonies that already existed. The rule that made this
+    legitimate was already in the codebase, just implicit: "the human is
+    the composer" was never about who types — it is that the composer and
+    the approver must be DIFFERENT parties, which an agent-composed +
+    human-approved flow satisfies exactly the way the MCP preflight flow
+    always has. (a) `POST /api/new/assist` runs the operator's own Claude
+    CLI with NO capability surface at all (empty `--strict-mcp-config`,
+    built-ins disallowed, no `--allowedTools` — `TestClaudeCLICompose`
+    pins the flag shape) and parses one fenced `ra-spec` block into a
+    validated draft (`parseSpecDraft`: strict decode, unknown field =
+    parse error, name/runtime vocabulary drops become warnings, then
+    `Spec.Validate` — the same rules the preview enforces). The draft is
+    job-record data (`jobState.Result`) that prefills the M8 form; the
+    describe pane is the primary mode when the CLI is on PATH, the manual
+    form is one click away, and both end at the unchanged preview/create
+    ceremony (verbatim `Render()`, scroll-to-end, server-recomputed
+    digest). The compose job runs on the reserved key `"(new)"` — not a
+    valid session name, so it can never take a real box's job slot. (b)
+    The assist prompt now STATES the session's approved policy
+    (`policyFacts`) so Claude plans inside it, and permits one fenced
+    `ra-policy-request` block when the policy blocks the instructions:
+    reason + additive fields only (hosts, packages, registries, ports,
+    secret names). `parsePolicyChangeRequest` validates by building the
+    merged spec and running `Spec.Validate` (one gate, no rule drift),
+    refuses a request that adds nothing (digest comparison), and the
+    result rides the job record as data with the server-computed `merged`
+    spec, so the browser holds no merge logic. The card renders under the
+    approval pane's rules (labels from the UI, values from the record,
+    punycode badge); Reject discards data, Review opens the M4 editor
+    prefilled with `merged` — diff, verbatim `RenderUpdate`, recomputed
+    `UpdateDigest`, unchanged. A request that fails validation
+    is dropped with its reason as a transcript line, parsed from the
+    final result text even on a failed run (the report "the policy blocks
+    X" arrives WITH the failure). The assist tool allowlist did not grow:
+    `sandbox_update`/`preflight_update` stay banned and
+    `TestAssistAllowlistIsMCPOnly` still pins it — the request path is
+    text, not tools. Verified end to end against the real CLI: a
+    description produced a least-privilege draft (python3, requests,
+    api.github.com, port 8000, correct refusals of registries/persist)
+    that previewed to the exact digest-pinned summary.
+16. ✅ The composer drafts the process too, assist becomes a
+    conversation, the update ceremony loses its typed name, and process
+    reachability is stated where the port is typed (2026-08-26). Four
+    changes, each on the UI surface. (a) The describe flow drafts the
+    sandbox AND its first process in one go: the `ra-spec` block gained
+    an optional `process` field ({name, command, ready_port}), and the
+    prompt tells Claude to design the process FIRST and derive the
+    policy from what it needs — its packages, its hosts, its port among
+    the forwarded ports. `parseSpecDraft` validates the process with the
+    create step's own rules (drop + warning on failure; a kept process
+    whose port the draft does not forward warns), the draft prefills the
+    form's new process fields, and `POST /api/new/create` takes the
+    process NEXT TO the ceremony, never inside it: it is not a grant, so
+    it is absent from the summary and the digest, shown as its own
+    labeled note on the review screen, validated before anything boots,
+    and started through `session.StartProcess` in the same create job
+    after the boot (autostart never sent). (b) The assist pane is a
+    back-and-forth: each run's job record carries an outcome (kind
+    `assist`) with a `conversation` id — the CLI's own session id from
+    its result event — and the next message sends it back, which the
+    runner resumes with `--resume` in the SAME working directory (the
+    CLI keys stored conversations by cwd, so a conversation's dir now
+    outlives its runs; capped at 8, oldest removed, unknown or
+    cross-session ids refused). Every turn carries the same allowlist
+    and disallowed built-ins; a follow-up sends a short continuation
+    prompt. (c) `POST /api/sessions/{name}/update` dropped
+    `confirm_name`: the transition digest already pins the box and the
+    change (name + from + to), so the typed name checked nothing the
+    digest does not — the edit review's Approve now sits behind the same
+    scroll-to-the-end gate as the approval pane and the create review.
+    Destroy KEEPS its typed name: a delete has no digest to protect it.
+    (d) The answer to "the process runs but Chrome cannot reach it":
+    reachability is a property of the approved policy (only
+    spec.ForwardPorts, forwarded at boot), and the UI now states that
+    fact everywhere the port appears — the Breakdown panel shows each
+    forwarded port's LIVE host address from state.forwards as a link
+    (the host side can be a fallback port when the guest port was busy
+    on the host), a recorded process's ready port shows its link or the
+    reason it has none, the start-a-process form warns under the port
+    field while the operator types, and both `process start` and create
+    jobs write the same note into their transcripts, so agents driving
+    the routes see it too.
+17. ⬜ Windows backend; then prepared base images for each stack,
     memory/disk limits, save/restore, real signing/notarization, and Wasm
     tier exploration.
 
@@ -930,6 +1102,29 @@ be wrong.
   op-classification is what makes even an explicit probe cost nothing. A
   new UI route that contacts a daemon is a POST, goes in that table, and
   gets a reason why a prefetch cannot start it.
+- The UI may compose a policy only where **the composer and the approver
+  are different parties**, and never without the ceremony. That is the
+  rule behind the editor, the new-sandbox form, and (M9) the agent-led
+  paths, and it is what "no start route" really meant: an approval screen
+  composed and approved by the same party is not an approval — true of an
+  agent that approves its own spec, and true of a rubber stamp. The human
+  composing for their own approval is fine (the editor, the form);
+  Claude composing for the HUMAN's approval is fine (the describe pane,
+  policy-change requests) — the same relation the MCP preflight flow
+  always had. So a composing route in the UI keeps all of:
+  `Render()`/`RenderUpdate()` shown verbatim, a digest that the SERVER
+  recomputes from the spec it is about to apply and refuses on a
+  mismatch, and each refusal placed before the summary is rendered. An
+  agent proposal adds two obligations: it is DATA on a job record that
+  prefills a form (nothing applies it — `parseSpecDraft` and
+  `parsePolicyChangeRequest` validate with the same `Spec.Validate` the
+  ceremony uses, and the change request's `merged` spec is computed
+  server-side), and the proposing run gets no policy-composing tools
+  (compose has no tools at all; assist's allowlist is unchanged and
+  pinned). What must never appear is a route through which anyone but
+  the person at the window APPROVES — an auto-approved draft, a request
+  applied without the edit ceremony, or a summary re-worded between
+  validation and approval.
 - The loopback UI server has authentication and an origin check, or it is
   a remote-destroy button — and **loopback is not a permission
   boundary**: each uid on the machine can connect, and TCP has no peer
@@ -937,6 +1132,19 @@ be wrong.
   and a 0600 file, never a URL, never a cookie. `New` refuses
   non-loopback addresses before a listener exists, and there is no flag
   to change that.
+- The UI's assist and compose routes stay keyless: they run the
+  operator's own Claude Code CLI and never call a model API. Claude's one
+  capability surface on the assist path is the runanywhere MCP server
+  with the pinned tool allowlist (`assistAllowedTools` in
+  `internal/uiserver/assist.go`) — never a built-in host tool, never a
+  policy-composing or approval tool; the compose path (M9) gets NO tools
+  at all (empty strict MCP config, built-ins disallowed). The allowlist
+  is legibility, not the boundary (the approved policy is), but to grow
+  it is a decision with a review, not a convenience:
+  `TestAssistAllowlistIsMCPOnly` pins it, and the prompt on stdin — not
+  argv — is part of the contract. Policy-change requests did not touch
+  the allowlist: they are text in the final message, parsed and validated
+  server-side, and only the human's edit ceremony applies them.
 - The policy that a UI shows is `Spec.Render()` exactly as rendered,
   because a re-worded rendering is a second source of truth for the
   approval screen — the bug class that the digest exists to close.

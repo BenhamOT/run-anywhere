@@ -50,6 +50,23 @@ type jobAccepted struct {
 // startJob runs one verb as a job and answers 202 — or 409 with the id of
 // the job already holding the session, which the UI attaches to instead.
 func (s *Server) startJob(w http.ResponseWriter, name, verb string, fn func(ctx context.Context) error) {
+	s.startStreamingJob(w, name, verb, func(ctx context.Context, _ func(string)) error {
+		return fn(ctx)
+	})
+}
+
+// startStreamingJob is startJob for a verb that emits transcript lines
+// while it runs (assist, create).
+func (s *Server) startStreamingJob(w http.ResponseWriter, name, verb string, fn func(ctx context.Context, emit func(string)) error) {
+	s.startResultJob(w, name, verb, func(ctx context.Context, emit func(string)) (any, error) {
+		return nil, fn(ctx, emit)
+	})
+}
+
+// startResultJob is startStreamingJob for a verb whose outcome is a value
+// the browser needs (a compose job's spec draft, an assist job's
+// policy-change request), carried on the job record as data.
+func (s *Server) startResultJob(w http.ResponseWriter, name, verb string, fn func(ctx context.Context, emit func(string)) (any, error)) {
 	id, err := s.jobs.start(name, verb, fn)
 	var busy errJobRunning
 	if errors.As(err, &busy) {

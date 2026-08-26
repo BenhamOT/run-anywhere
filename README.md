@@ -173,9 +173,11 @@ printf %s "$TOKEN" | runanywhere secret set --repo ./repo MY_TOKEN
 interface only. It lists each sandbox on the machine, shows the full
 approved policy of each one, controls the lifecycle, edits policies
 through the same re-approval path as `sandbox update`, and holds the
-approval queue that agents put requests into. It can see and stop boxes.
-It cannot run commands in them, touch their files, or start new ones. It
-prints a single-use link. After that first click, a bearer token
+approval queue that agents put requests into. It also composes a new
+sandbox: you declare the policy in a form, read the exact summary that
+the session will enforce, and approve it — the same ceremony as the
+terminal, with the same digest. It cannot run commands in a box or touch
+its files. It prints a single-use link. After that first click, a bearer token
 authenticates each request, and the token is never in a URL. The server
 serves 127.0.0.1 only — reach it from an other machine with `ssh -L`.
 

@@ -168,26 +168,20 @@ func (s *Server) handlePreview(w http.ResponseWriter, r *http.Request, name stri
 // the preview displayed; the server recomputes it from the submitted spec
 // and the box's CURRENT policy and refuses a mismatch, so an approval can
 // neither be replayed against a box that has since moved nor apply a spec
-// other than the one that was shown.
+// other than the one that was shown. There is no typed-name gate here: the
+// digest already pins both the box and the transition (it covers session
+// name + from + to), so a typed name adds friction and no check the digest
+// does not make. The destroy route keeps its typed name — deleting a disk
+// is the one verb with no digest that can protect it from a stale page.
 type updateRequest struct {
 	Spec         session.Spec `json:"spec"`
 	UpdateDigest string       `json:"update_digest"`
-	ConfirmName  string       `json:"confirm_name"`
 }
 
 func (s *Server) handleUpdate(w http.ResponseWriter, r *http.Request, name string) {
 	var req updateRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeAPIError(w, http.StatusBadRequest, apiError{Error: "body must be JSON: {\"spec\": {...}, \"update_digest\": ..., \"confirm_name\": ...}", Kind: "invalid", Source: "disk"})
-		return
-	}
-	if req.ConfirmName != name {
-		writeAPIError(w, http.StatusBadRequest, apiError{
-			Error:  "confirm_name does not match the session name",
-			Kind:   "invalid",
-			Source: "disk",
-			Hint:   "an update restarts the box under a new policy; type the session's exact name to confirm",
-		})
+		writeAPIError(w, http.StatusBadRequest, apiError{Error: "body must be JSON: {\"spec\": {...}, \"update_digest\": ...}", Kind: "invalid", Source: "disk"})
 		return
 	}
 	info, next, ok := s.resolveDraft(w, r, name, req.Spec)
