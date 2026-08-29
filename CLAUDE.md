@@ -677,7 +677,13 @@ section, and this is intentional).
     restart it through the UI, destroy it behind the typed-name gate.
     Verified end to end against the real linuxns backend (all three
     scenarios green on a real kernel), and `behave --dry-run` binds
-    every step without booting anything. The suite's FIRST real run
+    every step without booting anything. `tests/integration/godog/` is
+    the same suite as Go code (godog, a test-only dependency, behind the
+    `integration` build tag): it runs the SAME feature file — one
+    scenario source, two runners, so they cannot drift — under
+    `go test -tags integration ./tests/integration/godog`, and it is the
+    suite to wire into CI. Also verified green end to end on the real
+    linuxns backend (3 scenarios, 14 steps). The suite's FIRST real run
     found a real bug, which is the argument for it: `readyScript`
     (internal/session/process.go) answered "is anything listening on
     the port" with `ss -ltn || netstat -ltn`, and the linuxns base

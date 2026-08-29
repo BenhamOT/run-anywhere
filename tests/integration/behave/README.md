@@ -11,6 +11,12 @@ uses: the UI server's HTTP API and the CLI. They cover:
 See `docs/integration-testing.md` for the option analysis (Behave vs
 godog vs plain Go).
 
+The feature file here (`features/sandbox.feature`) is shared: the godog
+suite at `tests/integration/godog/` runs the same file under `go test
+-tags integration`, so the two runners cannot drift apart. A change to
+the feature file needs matching steps in BOTH `features/steps/` (Python)
+and `tests/integration/godog/suite_test.go` (Go).
+
 ## Requirements
 
 - A `runanywhere` binary with a working backend on this machine:

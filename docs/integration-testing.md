@@ -65,33 +65,32 @@ Run it:
 See `tests/integration/behave/README.md` for the environment variables
 and the cleanup story.
 
-## Option B — godog (Cucumber for Go)
+## Option B — godog (Cucumber for Go) — implemented
 
 [godog](https://github.com/cucumber/godog) runs the same Gherkin
-feature files with step implementations in Go, under `go test`.
+feature files with step implementations in Go, under `go test`. The
+suite is included at `tests/integration/godog/`, behind the
+`integration` build tag.
 
-- Good: the same readable scenarios, one toolchain. The steps can call
-  `internal/session` directly or drive the HTTP API, and they can reuse
-  the repository's test helpers.
-- Good: one `go test -tags integration ./tests/integration/...` command
-  in CI; no Python.
+- Good: the same readable scenarios, one toolchain. The steps drive the
+  UI HTTP API and the CLI, exactly like the Behave steps.
+- Good: one command in CI, no Python:
+
+      go build -o runanywhere ./cmd/runanywhere
+      go test -tags integration ./tests/integration/godog -v
+
 - Cost: one Go module dependency (the project prefers boring, auditable
   dependencies — godog is a test-only dependency, which is the mild
   form of that cost). Step code in Go is more verbose than in Python.
 
-Sketch (not included in the repository yet):
-
-    //go:build integration
-
-    func InitializeScenario(ctx *godog.ScenarioContext) {
-        ctx.Step(`^a sandbox "([^"]*)" with forwarded port (\d+)$`, createSandbox)
-        ctx.Step(`^the forwarded port answers HTTP$`, portAnswers)
-        // ...
-    }
-
-The Behave scaffold's feature file works for godog unchanged — Gherkin
-is the shared language, so a later move from A to B keeps the
-scenarios.
+The godog suite reads the **same feature file** as the Behave scaffold
+(`tests/integration/behave/features/sandbox.feature`), on purpose:
+Gherkin is the shared language, and one source means the two runners
+cannot drift apart. `RA_IT_FEATURES` points the suite at a different
+feature directory; `RUNANYWHERE_BIN` and `RA_IT_TIMEOUT` mean the same
+as in the Behave harness. The default `go test ./...` sees the package
+as "no test files" and stays fast — the build tag keeps the real boot
+out of the unit-test path.
 
 ## Option C — a plain Go scenario harness
 
@@ -109,15 +108,14 @@ standard library.
 
 ## Recommendation
 
-- Choose **godog (B)** or **plain Go (C)** for the suite that CI runs:
-  one toolchain, and the linuxns backend already gives CI a real
-  backend on an ordinary Linux runner (when the runner permits
-  unprivileged user namespaces).
-- Use the **Behave scaffold (A)** as the executable specification when
-  Gherkin readability matters to the team, or when the people who write
-  scenarios work in Python. It is complete for the three target
-  scenarios and is the fastest path to a first green run on a developer
-  machine.
+- Run **godog (B)** in CI: one toolchain, one `go test` command, and
+  the linuxns backend already gives CI a real backend on an ordinary
+  Linux runner (when the runner permits unprivileged user namespaces).
+  Both suites are included and both pass against the real linuxns
+  backend; godog is the one to wire into CI.
+- Keep the **Behave scaffold (A)** for teams that write scenarios in
+  Python or want Behave's reporting. It runs the same feature file, so
+  it stays green for free as long as the steps stay in step.
 - Whichever option runs in CI: keep it a separate job from `go test
   ./...`, give it a real timeout (a first boot downloads a base
   image), and point `RUNANYWHERE_SESSION_ROOT` at a per-run temporary
