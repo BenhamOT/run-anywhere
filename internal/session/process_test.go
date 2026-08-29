@@ -861,3 +861,16 @@ func TestArmingAutostartNeedsNothingWithoutADisk(t *testing.T) {
 		t.Errorf("autostart on an ephemeral session should need no confirmation: %v", err)
 	}
 }
+
+// TestReadyScriptNeedsOnlyGrep pins the readiness check's fallback: the
+// linuxns base image carries neither ss nor netstat, so the script must be
+// able to answer from /proc/net/tcp{,6} with grep alone — with the port in
+// uppercase hex, which is how the kernel prints it there.
+func TestReadyScriptNeedsOnlyGrep(t *testing.T) {
+	s := readyScript(8000)
+	for _, want := range []string{"/proc/net/tcp", "/proc/net/tcp6", ":1F40 ", "ss -ltn"} {
+		if !strings.Contains(s, want) {
+			t.Errorf("readyScript(8000) is missing %q:\n%s", want, s)
+		}
+	}
+}

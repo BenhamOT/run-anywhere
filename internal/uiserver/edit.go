@@ -83,15 +83,20 @@ type previewView struct {
 // edits, returning the previous state and the validated next spec. Every
 // refusal happens here, BEFORE anything is rendered or applied — a summary
 // shown for a change that cannot happen has already spent the human's
-// attention.
-func (s *Server) resolveDraft(w http.ResponseWriter, r *http.Request, name string, spec session.Spec) (*session.Info, session.Spec, bool) {
+// attention. Each refusal also goes into the request memory under verb, so
+// a later assist run can explain what the editor would not accept.
+func (s *Server) resolveDraft(w http.ResponseWriter, r *http.Request, name, verb string, spec session.Spec) (*session.Info, session.Spec, bool) {
+	refuse := func(status int, e apiError) {
+		s.recordRefusal(name, verb, e)
+		writeAPIError(w, status, e)
+	}
 	info, err := s.ops.Info(name)
 	if err != nil {
 		writeInfoError(w, name, err)
 		return nil, session.Spec{}, false
 	}
 	if spec.Name != "" && spec.Name != name {
-		writeAPIError(w, http.StatusBadRequest, apiError{
+		refuse(http.StatusBadRequest, apiError{
 			Error:  "a session cannot be renamed — the spec's name must match the box being edited",
 			Kind:   "invalid",
 			Source: "disk",
@@ -104,11 +109,11 @@ func (s *Server) resolveDraft(w http.ResponseWriter, r *http.Request, name strin
 	// included, because a host the firewall cannot enforce is worse on an
 	// approval screen than a failed start.
 	if err := spec.Validate(); err != nil {
-		writeAPIError(w, http.StatusBadRequest, apiError{Error: err.Error(), Kind: "invalid", Source: "disk"})
+		refuse(http.StatusBadRequest, apiError{Error: err.Error(), Kind: "invalid", Source: "disk"})
 		return nil, session.Spec{}, false
 	}
 	if err := session.CheckUpdatable(&info.State, spec); err != nil {
-		writeAPIError(w, http.StatusBadRequest, apiError{Error: err.Error(), Kind: "invalid", Source: "disk"})
+		refuse(http.StatusBadRequest, apiError{Error: err.Error(), Kind: "invalid", Source: "disk"})
 		return nil, session.Spec{}, false
 	}
 	return &info, spec, true
@@ -149,7 +154,7 @@ func (s *Server) handlePreview(w http.ResponseWriter, r *http.Request, name stri
 		writeAPIError(w, http.StatusBadRequest, apiError{Error: "body must be JSON: {\"spec\": {...}}", Kind: "invalid", Source: "disk"})
 		return
 	}
-	info, next, ok := s.resolveDraft(w, r, name, req.Spec)
+	info, next, ok := s.resolveDraft(w, r, name, "update preview", req.Spec)
 	if !ok {
 		return
 	}
@@ -184,17 +189,19 @@ func (s *Server) handleUpdate(w http.ResponseWriter, r *http.Request, name strin
 		writeAPIError(w, http.StatusBadRequest, apiError{Error: "body must be JSON: {\"spec\": {...}, \"update_digest\": ...}", Kind: "invalid", Source: "disk"})
 		return
 	}
-	info, next, ok := s.resolveDraft(w, r, name, req.Spec)
+	info, next, ok := s.resolveDraft(w, r, name, "update", req.Spec)
 	if !ok {
 		return
 	}
 	if want := next.UpdateDigest(info.State.Spec); req.UpdateDigest != want {
-		writeAPIError(w, http.StatusConflict, apiError{
+		e := apiError{
 			Error:  "the update digest does not match this transition — either the draft or the box's policy changed since the preview",
 			Kind:   "invalid",
 			Source: "disk",
 			Hint:   "preview the change again and re-approve what it shows",
-		})
+		}
+		s.recordRefusal(name, "update", e)
+		writeAPIError(w, http.StatusConflict, e)
 		return
 	}
 	s.startJob(w, name, "update", func(ctx context.Context) error {

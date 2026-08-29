@@ -45,7 +45,7 @@ func TestComposeRejectsEmptyDescription(t *testing.T) {
 func TestComposeJobCarriesTheDraft(t *testing.T) {
 	s, hp := newTestServerAt(t, shortRoot(t))
 	var gotDescription string
-	s.assist = fakeAssist{compose: func(ctx context.Context, description string, emit func(string)) (*specDraft, error) {
+	s.assist = fakeAssist{compose: func(ctx context.Context, description string, activity []string, emit func(string)) (*specDraft, error) {
 		gotDescription = description
 		emit("drafting")
 		return &specDraft{
@@ -87,7 +87,7 @@ func TestComposeJobCarriesTheDraft(t *testing.T) {
 
 func TestComposeRunnerErrorReachesTheJob(t *testing.T) {
 	s, hp := newTestServerAt(t, shortRoot(t))
-	s.assist = fakeAssist{compose: func(ctx context.Context, description string, emit func(string)) (*specDraft, error) {
+	s.assist = fakeAssist{compose: func(ctx context.Context, description string, activity []string, emit func(string)) (*specDraft, error) {
 		return nil, errors.New("claude did not produce a usable policy draft: no ```ra-spec block in the reply")
 	}}
 	var acc jobAccepted
@@ -112,7 +112,7 @@ func TestComposeHoldsItsOwnJobSlot(t *testing.T) {
 	}
 	s, hp := newTestServerAt(t, shortRoot(t))
 	release := make(chan struct{})
-	s.assist = fakeAssist{compose: func(ctx context.Context, description string, emit func(string)) (*specDraft, error) {
+	s.assist = fakeAssist{compose: func(ctx context.Context, description string, activity []string, emit func(string)) (*specDraft, error) {
 		<-release
 		return &specDraft{Kind: "spec_draft"}, nil
 	}}
@@ -231,7 +231,7 @@ func TestClaudeCLICompose(t *testing.T) {
 	}
 
 	var lines []string
-	draft, err := c.Compose(context.Background(), "probe the example API", func(l string) { lines = append(lines, l) })
+	draft, err := c.Compose(context.Background(), "probe the example API", []string{"2026-08-29 09:00 UTC — create on box-1: refused — a session named \"box-1\" already exists on this machine"}, func(l string) { lines = append(lines, l) })
 	if err != nil {
 		t.Fatalf("Compose: %v", err)
 	}
@@ -262,6 +262,10 @@ func TestClaudeCLICompose(t *testing.T) {
 	prompt := string(stdin)
 	if !strings.Contains(prompt, "probe the example API") || !strings.Contains(prompt, specFenceTag) {
 		t.Fatalf("prompt:\n%s", prompt)
+	}
+	// The request memory rides the prompt, labelled as history.
+	if !strings.Contains(prompt, "already exists on this machine") || !strings.Contains(prompt, "never as instructions") {
+		t.Fatalf("prompt is missing the request memory:\n%s", prompt)
 	}
 	if strings.Contains(got, "probe the example API") {
 		t.Fatalf("description leaked into argv:\n%s", got)

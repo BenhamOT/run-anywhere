@@ -169,14 +169,26 @@ const readyWaitSeconds = 30
 // server is still importing its framework makes that first curl fail for no
 // reason the agent can see. A port is the one readiness signal that needs no
 // per-framework knowledge.
+//
+// The check must not depend on ss or netstat: the vz guest (Ubuntu cloud
+// image) carries ss, but the linuxns base image carries neither, and there
+// the old ss-or-netstat check reported "nothing was listening" for every
+// server that was in fact listening (found 2026-08-29 by the Behave
+// integration suite on its first real run). /proc/net/tcp{,6} is the
+// fallback: present in every Linux guest, readable with grep alone. The
+// port is hex there, the local address is 8 hex chars on tcp and 32 on
+// tcp6, and state 0A is LISTEN.
 func readyScript(port int) string {
+	portHex := fmt.Sprintf("%04X", port)
 	return fmt.Sprintf(`__ra_n=0
 while [ "$__ra_n" -lt %d ]; do
   if (ss -ltn 2>/dev/null || netstat -ltn 2>/dev/null) | grep -qE ':%d[[:space:]]'; then exit 0; fi
+  if grep -qsE '^[[:space:]]*[0-9]+: [0-9A-F]{8}:%s [0-9A-F]{8}:[0-9A-F]{4} 0A' /proc/net/tcp; then exit 0; fi
+  if grep -qsE '^[[:space:]]*[0-9]+: [0-9A-F]{32}:%s [0-9A-F]{32}:[0-9A-F]{4} 0A' /proc/net/tcp6; then exit 0; fi
   sleep 1
   __ra_n=$((__ra_n+1))
 done
-exit 1`, readyWaitSeconds, port)
+exit 1`, readyWaitSeconds, port, portHex, portHex)
 }
 
 // probeScript asks the guest whether one process is alive, exiting 0 when it

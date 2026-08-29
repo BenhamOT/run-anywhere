@@ -84,6 +84,9 @@ type jobRunner struct {
 	byID   map[string]*jobState
 	active map[string]string // session name → running job id
 	now    func() time.Time
+	// onDone, when set, gets a snapshot of every finished job — the request
+	// memory's hook. It runs outside the lock and must not block.
+	onDone func(jobState)
 }
 
 func newJobRunner(now func() time.Time) *jobRunner {
@@ -151,7 +154,6 @@ func (j *jobRunner) start(sessionName, verb string, fn func(ctx context.Context,
 		defer cancel()
 		result, err := fn(ctx, emit)
 		j.mu.Lock()
-		defer j.mu.Unlock()
 		job.Done = true
 		job.Note = ""
 		delete(j.active, sessionName)
@@ -165,6 +167,15 @@ func (j *jobRunner) start(sessionName, verb string, fn func(ctx context.Context,
 		if err != nil {
 			job.Error = err.Error()
 			job.Kind, job.Hint = classifyJobError(verb, err, ctx)
+		}
+		// The completion hook gets a snapshot without the transcript — the
+		// request memory keeps outcomes, never logs.
+		snapshot := *job
+		snapshot.Transcript = nil
+		hook := j.onDone
+		j.mu.Unlock()
+		if hook != nil {
+			hook(snapshot)
 		}
 	}()
 	// The progress ticker: a pause blocked behind a long exec sends

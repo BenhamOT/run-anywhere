@@ -23,7 +23,7 @@ import (
 type fakeAssist struct {
 	availErr error
 	run      func(ctx context.Context, task assistTask, emit func(string)) (*assistOutcome, error)
-	compose  func(ctx context.Context, description string, emit func(string)) (*specDraft, error)
+	compose  func(ctx context.Context, description string, activity []string, emit func(string)) (*specDraft, error)
 }
 
 func (f fakeAssist) Available() error { return f.availErr }
@@ -33,11 +33,11 @@ func (f fakeAssist) Run(ctx context.Context, task assistTask, emit func(string))
 	}
 	return f.run(ctx, task, emit)
 }
-func (f fakeAssist) Compose(ctx context.Context, description string, emit func(string)) (*specDraft, error) {
+func (f fakeAssist) Compose(ctx context.Context, description string, activity []string, emit func(string)) (*specDraft, error) {
 	if f.compose == nil {
 		return nil, errors.New("this fake has no compose")
 	}
-	return f.compose(ctx, description, emit)
+	return f.compose(ctx, description, activity, emit)
 }
 
 // runningSession writes a session fixture whose Live is "running": state

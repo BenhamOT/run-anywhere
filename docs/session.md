@@ -219,7 +219,11 @@ knows it exists. A **managed process** is that record:
   a wait of up to 30 s for the port. Thus the loop this exists for (start
   the server, *then* curl it) does not race the bind. A port that never
   opens is reported, and the process stays up: it runs, and a kill would
-  throw away the log that explains it.
+  throw away the log that explains it. The port check must not depend on
+  guest tooling: it tries `ss`/`netstat` and falls back to
+  `/proc/net/tcp{,6}` with grep alone, because the linuxns base image
+  carries neither tool — before the fallback (2026-08-29), `--ready-port`
+  failed on that backend for every server that was in fact listening.
 - **State lives in `state.json`** (`State.Processes`): the name, the
   command line, the log path, the autostart setting, and a mark if it was
   stopped on purpose. The record outlives the daemon, and that is what

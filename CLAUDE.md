@@ -640,7 +640,62 @@ section, and this is intentional).
     field while the operator types, and both `process start` and create
     jobs write the same note into their transcripts, so agents driving
     the routes see it too.
-17. ⬜ Windows backend; then prepared base images for each stack,
+17. ✅ Fewer clicks in the window, a request memory for Claude, and the
+    integration-test story (2026-08-29). Three changes. (a) Progressive
+    disclosure in the UI: secondary detail now folds behind small toggle
+    buttons — the detail page's verbatim approved summary (the digest
+    stays visible; the exact bytes are one click away, unchanged), the
+    clone/terminal commands on the detail and review screens, Claude's
+    draft explanation, and a boot or process job's transcript (folded to
+    its newest line; assist, compose, and every failure stay fully open,
+    because there the transcript is the outcome). The describe flow lost
+    a screen: a clean compose draft goes STRAIGHT to the review step
+    (the browser posts it to `/api/new/preview` itself); "Back to the
+    form" keeps every field one click away, a draft with warnings still
+    lands in the form first. The bound on all of it is the ceremony
+    rule: a summary a human approves — the approval pane, the edit
+    review, the create review — never folds and keeps its
+    scroll-to-the-end gate. (b) The request memory
+    (`internal/uiserver/activity.go`): `<root>/.ui-activity.jsonl` (a
+    file, not a directory — the `.ui-token` lesson) remembers every
+    finished job and every refused create/update request (digest
+    mismatch, validation failure, taken name) as {time, session, verb,
+    outcome, error, hint} — no transcripts, no summaries, no secret
+    values, best-effort by design, compacted to its newest 200 entries.
+    The assist prompt states the session's recent entries and the
+    compose prompt the machine-wide ones, labelled as history and never
+    instructions, so Claude troubleshoots "the UI would not let me" from
+    the record instead of interrogating the operator. It is on disk so
+    it survives a UI restart — the failure the operator asks about is
+    usually older than the current process. Not approval evidence; the
+    queue stays that, outside the session root. (c) The scenario-level
+    integration tests, under `tests/integration/` (an options document,
+    `docs/integration-testing.md`, existed briefly and was removed once
+    both suites were in — the suites' own READMEs carry the run
+    instructions now): `tests/integration/behave/` is a working Behave
+    scaffold: create a sandbox with a first process through the UI API,
+    reach it through the forwarded port, edit the process over the CLI,
+    restart it through the UI, destroy it behind the typed-name gate.
+    Verified end to end against the real linuxns backend (all three
+    scenarios green on a real kernel), and `behave --dry-run` binds
+    every step without booting anything. `tests/integration/godog/` is
+    the same suite as Go code (godog, a test-only dependency, behind the
+    `integration` build tag): it runs the SAME feature file — one
+    scenario source, two runners, so they cannot drift — under
+    `go test -tags integration ./tests/integration/godog`, and it is the
+    suite to wire into CI. Also verified green end to end on the real
+    linuxns backend (3 scenarios, 14 steps). The suite's FIRST real run
+    found a real bug, which is the argument for it: `readyScript`
+    (internal/session/process.go) answered "is anything listening on
+    the port" with `ss -ltn || netstat -ltn`, and the linuxns base
+    image carries neither — so `--ready-port` failed for every process
+    on that backend, reporting "nothing was listening" about servers
+    that were listening. The vz guest (an Ubuntu cloud image) has ss,
+    which is why nothing had noticed. The script now falls back to
+    /proc/net/tcp{,6} with grep alone (the port in uppercase hex, state
+    0A), which every Linux guest can answer;
+    `TestReadyScriptNeedsOnlyGrep` pins the fallback.
+18. ⬜ Windows backend; then prepared base images for each stack,
     memory/disk limits, save/restore, real signing/notarization, and Wasm
     tier exploration.
 

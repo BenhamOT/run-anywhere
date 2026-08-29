@@ -39,6 +39,12 @@ These packages are the parts that make a session:
 `cmd/runanywhere` connects these packages. It holds only the CLI
 concerns: argument parsing, prompts, and exit codes.
 
+Scenario-level integration tests live under `tests/integration/`: a
+godog suite (`tests/integration/godog/`, run with
+`go test -tags integration`, the suite for CI) and a Behave scaffold
+(`tests/integration/behave/`), both on one shared feature file. The
+README next to each suite says how to run it.
+
 ## Direction
 
 See the build order and the known gaps in CLAUDE.md for the work that is
