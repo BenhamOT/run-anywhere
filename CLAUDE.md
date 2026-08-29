@@ -668,10 +668,11 @@ section, and this is intentional).
     the record instead of interrogating the operator. It is on disk so
     it survives a UI restart — the failure the operator asks about is
     usually older than the current process. Not approval evidence; the
-    queue stays that, outside the session root. (c)
-    `docs/integration-testing.md` gives the scenario-test options
-    (Behave / godog / plain Go, with the trade-offs and a
-    recommendation), and `tests/integration/behave/` is a working Behave
+    queue stays that, outside the session root. (c) The scenario-level
+    integration tests, under `tests/integration/` (an options document,
+    `docs/integration-testing.md`, existed briefly and was removed once
+    both suites were in — the suites' own READMEs carry the run
+    instructions now): `tests/integration/behave/` is a working Behave
     scaffold: create a sandbox with a first process through the UI API,
     reach it through the forwarded port, edit the process over the CLI,
     restart it through the UI, destroy it behind the typed-name gate.

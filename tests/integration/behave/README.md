@@ -8,9 +8,6 @@ uses: the UI server's HTTP API and the CLI. They cover:
 3. Edit the process command, restart it, and reach it again.
 4. Destroy the sandbox.
 
-See `docs/integration-testing.md` for the option analysis (Behave vs
-godog vs plain Go).
-
 The feature file here (`features/sandbox.feature`) is shared: the godog
 suite at `tests/integration/godog/` runs the same file under `go test
 -tags integration`, so the two runners cannot drift apart. A change to

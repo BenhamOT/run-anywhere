@@ -10,8 +10,9 @@
 //	go build -o runanywhere ./cmd/runanywhere   # or ./scripts/build.sh on macOS
 //	go test -tags integration ./tests/integration/godog -v
 //
-// See docs/integration-testing.md for the option analysis, and
-// tests/integration/behave/features/sandbox.feature for the scenarios —
+// The scenarios live in tests/integration/behave/features/sandbox.feature —
 // the feature file is shared by both runners on purpose, so the two
-// suites cannot drift apart.
+// suites cannot drift apart. The requirements (a real backend, an
+// isolated session root, the RUNANYWHERE_BIN / RA_IT_TIMEOUT variables)
+// are the Behave scaffold's; see tests/integration/behave/README.md.
 package integration
