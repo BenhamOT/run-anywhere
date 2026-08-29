@@ -323,3 +323,15 @@ pre {
 
 /* process reachability (the forwarded-ports story, stated in place) */
 .proc-unreachable { color: var(--warn); }
+
+/* progressive disclosure: detail behind a toggle, never a ceremony */
+[hidden] { display: none !important; }
+.disclose { margin: 0.45rem 0; }
+.btn-disclose { display: block; margin-bottom: 0.3rem; }
+.job-last-line {
+  flex-basis: 100%;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 0.78rem;
+  overflow-wrap: anywhere;
+}
+.job-transcript-wrap { flex-basis: 100%; }

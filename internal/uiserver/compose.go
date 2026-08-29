@@ -46,9 +46,9 @@ import (
 // right bound for a pane a single human drives.
 const composeJobKey = "(new)"
 
-func (c *claudeCLI) Compose(ctx context.Context, description string, emit func(string)) (*specDraft, error) {
+func (c *claudeCLI) Compose(ctx context.Context, description string, activity []string, emit func(string)) (*specDraft, error) {
 	final, err := c.invoke(ctx, claudeInvocation{
-		prompt:          composePrompt(description),
+		prompt:          composePrompt(description, activity),
 		mcp:             false,
 		disallowedTools: assistDisallowedTools,
 	}, emit)
@@ -64,9 +64,9 @@ func (c *claudeCLI) Compose(ctx context.Context, description string, emit func(s
 
 // composePrompt carries everything the draft can be built from: the
 // vocabularies this binary can actually provision and grant, the
-// least-privilege rules, and the operator's description. Claude gets no
-// tools, so the prompt is the whole world.
-func composePrompt(description string) string {
+// least-privilege rules, the request memory, and the operator's
+// description. Claude gets no tools, so the prompt is the whole world.
+func composePrompt(description string, activity []string) string {
 	var b strings.Builder
 	b.WriteString("You draft the policy for a NEW RunAnywhere sandbox: an isolated VM with deny-by-default network egress and no host filesystem access except one approved directory.\n")
 	b.WriteString("The operator described what they want; the description is at the end. Your draft prefills a form the operator reviews, edits, and approves — it starts nothing by itself, and a human reads every grant before anything boots.\n\n")
@@ -91,6 +91,7 @@ func composePrompt(description string) string {
 	b.WriteString("- Least privilege. Grant only what the description clearly needs. When unsure, leave the field out — the operator can add it on the form, and a missing grant fails safe while a stray one does not.\n")
 	b.WriteString("- You have no tools and have not seen the operator's machine or repository. Draft from the description alone; say in the explanation what you assumed.\n")
 	b.WriteString("- Reply with a short explanation (one line per grant, saying why it is needed), then exactly one fenced code block whose info string is " + specFenceTag + ", containing one JSON object: {\"explanation\": \"...\", \"spec\": { the fields above }, \"process\": { as above, or omit it }}.\n")
+	b.WriteString(activitySection(activity))
 	b.WriteString("\nOperator description:\n")
 	b.WriteString(description)
 	return b.String()
@@ -140,8 +141,12 @@ func (s *Server) handleComposeNew(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, http.StatusBadRequest, apiError{Error: "the description is empty — say what the sandbox is for", Kind: "invalid", Source: "disk"})
 		return
 	}
+	// The compose run gets the machine-wide memory, not one box's: a draft
+	// is for a box that does not exist yet, and the failures worth knowing
+	// about (a taken name, a refused host on a recent create) span sessions.
+	activity := activityLines(s.activity.recent("", 8))
 	s.startResultJob(w, composeJobKey, "compose", func(ctx context.Context, emit func(string)) (any, error) {
-		draft, err := s.assist.Compose(ctx, description, emit)
+		draft, err := s.assist.Compose(ctx, description, activity, emit)
 		if err != nil {
 			return nil, err
 		}

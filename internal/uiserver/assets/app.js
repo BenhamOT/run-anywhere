@@ -540,23 +540,34 @@
             if (verb === "compose") {
               const res = job.result;
               if (!job.error && state.create && res && res.kind === "spec_draft") {
-                state.create.draft = res.spec || {};
-                state.create.draftName = (res.spec && res.spec.name) || state.create.draftName || "";
-                state.create.explanation = res.explanation || "";
-                state.create.warnings = res.warnings || [];
+                const c = state.create;
+                c.draft = res.spec || {};
+                c.draftName = (res.spec && res.spec.name) || c.draftName ||
+                  (c.view && c.view.suggested_name) || "";
+                c.explanation = res.explanation || "";
+                c.warnings = res.warnings || [];
                 // The drafted first process prefills the form's process
                 // fields — the human edits it like any other field, and the
                 // create step starts it after the approved policy boots.
                 if (res.process) {
-                  state.create.proc = {
+                  c.proc = {
                     name: res.process.name || "",
                     command: res.process.command || "",
                     port: res.process.ready_port ? String(res.process.ready_port) : "",
                   };
                 }
-                state.create.mode = "form";
                 state.job = null;
-                render();
+                // Fewer clicks, same ceremony: a clean draft goes straight
+                // to the review step — the verbatim summary, the scroll
+                // gate, and the recomputed digest are all unchanged, and
+                // "Back to the form" keeps every field one click away. A
+                // draft with warnings needs the human IN the form first.
+                if (!(c.warnings || []).length) {
+                  previewDraft(c);
+                } else {
+                  c.mode = "form";
+                  render();
+                }
                 return;
               }
               // A failed compose keeps its banner (error + transcript) on
@@ -689,12 +700,34 @@
     }
     // The live transcript (the assist verb streams Claude's work). Rendered
     // as textContent in a <pre>, exactly like every other untrusted string.
+    // A boot or process job folds it to its newest line — the line that
+    // says what it is doing now — with the full log one click away; an
+    // assist or compose run, or any failure, shows the whole thing, because
+    // there the transcript IS the outcome.
     if ((j.transcript || []).length) {
+      const expanded =
+        j.showTranscript !== undefined
+          ? j.showTranscript
+          : j.verb === "assist" || j.verb === "compose" || !!j.error;
+      if (!expanded) {
+        div.appendChild(el("span", "job-note job-last-line", j.transcript[j.transcript.length - 1]));
+      }
+      const full = el("div", "job-transcript-wrap");
       if (j.transcriptTruncated) {
-        div.appendChild(el("p", "caption", "…earlier transcript lines dropped…"));
+        full.appendChild(el("p", "caption", "…earlier transcript lines dropped…"));
       }
       const pre = el("pre", "job-transcript", j.transcript.join("\n\n"));
-      div.appendChild(pre);
+      full.appendChild(pre);
+      full.hidden = !expanded;
+      const toggle = button(expanded ? "Hide the full log" : "Show the full log", "btn btn-small", () => {
+        // Remember the choice on the job, so the next poll's rebuild
+        // keeps it; flip the DOM locally so the click answers at once.
+        j.showTranscript = full.hidden;
+        full.hidden = !full.hidden;
+        toggle.textContent = full.hidden ? "Show the full log" : "Hide the full log";
+      });
+      div.appendChild(toggle);
+      div.appendChild(full);
       // Keep the newest line in view while the job runs.
       setTimeout(() => { pre.scrollTop = pre.scrollHeight; }, 0);
     }
@@ -727,6 +760,24 @@
         setTimeout(() => (ev.target.textContent = "copy"), 1500);
       });
     });
+
+  // disclose hides detail behind a toggle button. Presentation only: the
+  // content is built either way, verbatim, and one click shows it. It is
+  // never used on an approval ceremony — a summary that must be read to
+  // the end (the approval pane, the edit review, the create review) is
+  // always fully on screen, because a summary nobody could see is a
+  // summary nobody approved.
+  const disclose = (showLabel, content, open) => {
+    const wrap = el("div", "disclose");
+    content.hidden = !open;
+    const b = button(open ? "Hide — " + showLabel : showLabel, "btn btn-small btn-disclose", () => {
+      content.hidden = !content.hidden;
+      b.textContent = content.hidden ? showLabel : "Hide — " + showLabel;
+    });
+    wrap.appendChild(b);
+    wrap.appendChild(content);
+    return wrap;
+  };
 
   const renderDetail = () => {
     clear(main);
@@ -777,10 +828,6 @@
     } else if (!d.policy) {
       polPanel.appendChild(el("p", "notice", "Loading…"));
     } else {
-      polPanel.appendChild(
-        el("p", "caption", "as approved, verbatim — this is the summary the digest pins")
-      );
-      polPanel.appendChild(el("pre", "policy-pre", d.policy.summary));
       const digestRow = el("div", "kv");
       digestRow.appendChild(el("span", "k", "digest"));
       const dv = el("span", "v mono", d.policy.digest);
@@ -792,13 +839,22 @@
       if (row.state.updated && !row.state.updated.startsWith("0001-")) {
         kv(polPanel, "re-approved", new Date(row.state.updated).toLocaleString());
       }
+      // The exact bytes sit one click away, verbatim — the Breakdown panel
+      // beside this one is layout, never a second source of truth, and the
+      // approval already happened, so this page may fold the summary.
+      const summaryDetail = el("div", "");
+      summaryDetail.appendChild(
+        el("p", "caption", "as approved, verbatim — this is the summary the digest pins")
+      );
+      summaryDetail.appendChild(el("pre", "policy-pre", d.policy.summary));
+      polPanel.appendChild(disclose("Show the approved summary", summaryDetail, false));
       const clone = el("div", "clone");
       clone.appendChild(el("p", "caption", "Clone this policy — boots a NEW session and still needs the approval step:"));
       const cmdRow = el("div", "cmd-row");
       cmdRow.appendChild(el("pre", "clone-pre", d.policy.clone_command));
       cmdRow.appendChild(copyButton(d.policy.clone_command));
       clone.appendChild(cmdRow);
-      polPanel.appendChild(clone);
+      polPanel.appendChild(disclose("Show the clone command", clone, false));
     }
     cols.appendChild(polPanel);
 
@@ -1586,10 +1642,12 @@
     const pre = el("pre", "policy-pre ap-summary", p.summary);
     main.appendChild(pre);
 
+    const term = el("div", "");
     const cmdRow = el("div", "cmd-row");
     cmdRow.appendChild(el("pre", "clone-pre", p.update_command));
     cmdRow.appendChild(copyButton(p.update_command));
-    main.appendChild(cmdRow);
+    term.appendChild(cmdRow);
+    main.appendChild(disclose("Show the terminal command", term, false));
 
     main.appendChild(el("p", "caption", "Applying restarts the box under this policy."));
     const err = el("p", "notice error");
@@ -1662,6 +1720,49 @@
           state.create.error = String(e);
           render();
         }
+      });
+  };
+
+  // previewDraft sends a compose draft to the preview route and opens the
+  // review step directly — the click the form's "Preview the policy"
+  // button would have cost. Nothing else changes: the review shows the
+  // server-rendered summary verbatim behind the same scroll gate, and the
+  // create step still echoes a digest the server recomputes. A draft the
+  // preview refuses falls back to the form with the refusal shown.
+  const previewDraft = (c) => {
+    const draft = Object.assign({}, c.draft);
+    draft.name = (c.draftName || "").trim();
+    c.procSend = null;
+    if (c.proc && c.proc.name && c.proc.command) {
+      const port = parseInt(c.proc.port, 10);
+      c.procSend = {
+        name: c.proc.name,
+        command: c.proc.command,
+        ready_port: isNaN(port) || port < 1 ? 0 : port,
+      };
+    }
+    apiPost("/api/new/preview", { spec: draft })
+      .then((r) => r.json().then((body) => ({ ok: r.ok, body })))
+      .then(({ ok, body }) => {
+        if (!state.create) return;
+        if (!ok) {
+          c.warnings = (c.warnings || []).concat([
+            "the draft did not pass the preview: " + body.error + (body.hint ? " — " + body.hint : ""),
+          ]);
+          c.mode = "form";
+          render();
+          return;
+        }
+        c.draft = draft;
+        c.plan = body;
+        c.mode = "form"; // where "Back to the form" lands
+        render();
+      })
+      .catch((ex) => {
+        if (!state.create) return;
+        c.warnings = (c.warnings || []).concat(["the preview failed: " + String(ex)]);
+        c.mode = "form";
+        render();
       });
   };
 
@@ -1856,7 +1957,7 @@
       el(
         "p",
         "caption",
-        "Say what the sandbox is for — including the process it should run, if any. Claude drafts the process first and derives a least-privilege policy from what it needs (its packages, its hosts, its port among the forwarded ports) — it has no tools and has not seen your files. The draft fills the form for your review, and you approve the exact summary before anything boots. The process starts in the same go, right after the boot."
+        "Say what the sandbox is for — including the process it should run, if any. Claude drafts the process first and derives a least-privilege policy from what it needs (its packages, its hosts, its port among the forwarded ports) — it has no tools and has not seen your files. A clean draft goes straight to the summary you approve; every field stays one click away behind “Back to the form”, and nothing boots before your approval. The process starts in the same go, right after the boot."
       )
     );
     const area = el("textarea", "assist-input describe-input");
@@ -1910,6 +2011,14 @@
         el("p", "review-count review-widens", "This policy grants the box reach it would not otherwise have — read every line.")
       );
     }
+    if (c.explanation) {
+      const why = el("div", "draft-note");
+      why.appendChild(
+        el("p", "caption", "Claude drafted this policy from your description — it has not seen your files. Its explanation:")
+      );
+      why.appendChild(el("pre", "draft-explanation", c.explanation));
+      main.appendChild(disclose("Show why Claude chose this policy", why, false));
+    }
     main.appendChild(el("p", "caption", "The exact summary this session will enforce:"));
     const pre = el("pre", "policy-pre ap-summary", p.summary);
     main.appendChild(pre);
@@ -1934,11 +2043,13 @@
       main.appendChild(note);
     }
 
-    main.appendChild(el("p", "caption", "The same policy from a terminal:"));
+    const term = el("div", "");
+    term.appendChild(el("p", "caption", "The same policy from a terminal:"));
     const cmdRow = el("div", "cmd-row");
     cmdRow.appendChild(el("pre", "clone-pre", p.start_command));
     cmdRow.appendChild(copyButton(p.start_command));
-    main.appendChild(cmdRow);
+    term.appendChild(cmdRow);
+    main.appendChild(disclose("Show the terminal command", term, false));
 
     const err = el("p", "notice error");
     main.appendChild(err);

@@ -87,6 +87,56 @@ dependency, temp-then-rename writes are exactly what simple watchers
 miss, and it could not replace the poll — liveness is a flock probe, and
 a daemon that dies touches no file.
 
+## Progressive disclosure — what may fold, and what may not
+
+The pages hide secondary detail behind small toggle buttons, so the
+common path costs fewer clicks and less reading. The rule that bounds
+this is the ceremony rule:
+
+- A summary that a human approves — the approval pane, the edit review,
+  the create review — is **always fully on screen**, verbatim, behind
+  the scroll-to-the-end gate. A folded ceremony is a summary nobody
+  read, so nothing there may fold.
+- Everything else may fold: the detail page's approved-summary bytes
+  (the digest stays visible; the exact bytes are one click away,
+  verbatim, and the approval already happened), the clone and terminal
+  commands, Claude's draft explanation, and a boot or process job's
+  transcript (folded to its newest line; an assist or compose run, or
+  any failure, stays fully open, because there the transcript is the
+  outcome).
+
+The describe flow also lost a screen: a clean compose draft goes
+straight to the review step — the browser posts the draft to
+`/api/new/preview` itself, and the unchanged review renders. "Back to
+the form" keeps every field one click away, a draft with warnings still
+lands in the form, and the ceremony did not move: the verbatim summary,
+the scroll gate, and the server-recomputed digest decide everything.
+
+## The request memory
+
+`<root>/.ui-activity.jsonl` (a file, not a directory — the `.ui-token`
+lesson) remembers what this window was asked to do and what came of it:
+one JSON line per finished job (every verb, assist and compose
+included) and per refused create/update request (a digest mismatch, a
+validation failure, a taken name). Entries carry a time, the session,
+the verb, an outcome (`ok`/`error`/`refused`), the error text the
+operator saw, and the hint — never a transcript, never a policy
+summary, never a secret value. The file is capped: past a size bound it
+is compacted to its newest 200 entries, temp-then-rename.
+
+What it is for: the assist prompt states the session's recent entries,
+and the compose prompt states the machine-wide ones, labelled as
+history and never as instructions — so Claude can troubleshoot "the
+update failed yesterday" from the record instead of asking the operator
+to reconstruct it. It survives a UI restart because the failure the
+operator asks about usually happened before the current `runanywhere
+ui` process started.
+
+What it is NOT: an audit record or approval evidence — the approval
+queue is that, and it deliberately lives outside the session root.
+Writing the memory is best-effort: a full disk fails the verb with the
+verb's own error, never with a bookkeeping error.
+
 ## Threat model
 
 A loopback listener that can destroy a VM is a remote-destroy button if
@@ -301,7 +351,10 @@ model API, exactly as in the assist pane.
 ## Policy-change requests from an assist run
 
 The assist prompt states the session's approved policy, so Claude plans
-inside it. When the policy blocks what the instructions need, Claude may
+inside it. It also states the session's recent request memory (see "The
+request memory" above), so Claude can troubleshoot what the operator
+already tried; the compose prompt carries the machine-wide memory for
+the same reason. When the policy blocks what the instructions need, Claude may
 end its reply with one fenced `ra-policy-request` block: a reason plus
 additive fields (`add_hosts`, `add_packages`, `add_registries`,
 `add_forward_ports`, `add_secret_names`).

@@ -39,6 +39,11 @@ These packages are the parts that make a session:
 `cmd/runanywhere` connects these packages. It holds only the CLI
 concerns: argument parsing, prompts, and exit codes.
 
+One document is not a package document:
+[integration-testing](integration-testing.md) gives the options for
+scenario-level integration tests (Behave, godog, plain Go) and points to
+the Behave scaffold at `tests/integration/behave/`.
+
 ## Direction
 
 See the build order and the known gaps in CLAUDE.md for the work that is

@@ -165,6 +165,10 @@ type Server struct {
 	// jobs runs the lifecycle verbs server-side, one per session at a
 	// time, on contexts the browser tab cannot cancel.
 	jobs *jobRunner
+	// activity is the request memory: finished jobs and refused requests,
+	// kept on disk so the assist and compose runs can troubleshoot what the
+	// operator tried before. See activity.go.
+	activity *activityLog
 	// sse pushes disk-state snapshots to subscribed browsers.
 	sse *sseHub
 
@@ -234,7 +238,9 @@ func New(version string, logw io.Writer, opts Options) (*Server, error) {
 	s.bootstrapExp = s.now().Add(bootstrapTTL)
 	s.lastActivity = s.now()
 	s.mu.Unlock()
+	s.activity = newActivityLog(root, s.now)
 	s.jobs = newJobRunner(s.now)
+	s.jobs.onDone = s.recordJob
 	s.sse = newSSEHub(s)
 	s.handler = s.buildHandler()
 	return s, nil

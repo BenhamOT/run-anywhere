@@ -134,7 +134,7 @@ func (s *Server) handlePlan(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, http.StatusBadRequest, apiError{Error: "body must be JSON: {\"spec\": {...}}", Kind: "invalid", Source: "disk"})
 		return
 	}
-	spec, ok := s.resolveNewDraft(w, req.Spec)
+	spec, ok := s.resolveNewDraft(w, "create preview", req.Spec)
 	if !ok {
 		return
 	}
@@ -176,36 +176,46 @@ func (s *Server) handleCreate(w http.ResponseWriter, r *http.Request) {
 	// a box the human did not ask for.
 	proc := req.Process
 	if proc != nil {
+		procSession := strings.TrimSpace(req.Spec.Name)
+		if procSession == "" {
+			procSession = composeJobKey
+		}
+		refuseProc := func(e apiError) {
+			s.recordRefusal(procSession, "create", e)
+			writeAPIError(w, http.StatusBadRequest, e)
+		}
 		proc.Name = strings.TrimSpace(proc.Name)
 		proc.Command = strings.TrimSpace(proc.Command)
 		if proc.Name == "" && proc.Command == "" {
 			proc = nil
 		} else {
 			if err := session.ValidateProcessName(proc.Name); err != nil {
-				writeAPIError(w, http.StatusBadRequest, apiError{Error: err.Error(), Kind: "invalid", Source: "disk"})
+				refuseProc(apiError{Error: err.Error(), Kind: "invalid", Source: "disk"})
 				return
 			}
 			if proc.Command == "" {
-				writeAPIError(w, http.StatusBadRequest, apiError{Error: "the first process needs a command", Kind: "invalid", Source: "disk"})
+				refuseProc(apiError{Error: "the first process needs a command", Kind: "invalid", Source: "disk"})
 				return
 			}
 			if proc.ReadyPort < 0 || proc.ReadyPort > 65535 {
-				writeAPIError(w, http.StatusBadRequest, apiError{Error: "the first process's ready_port must be a port number", Kind: "invalid", Source: "disk"})
+				refuseProc(apiError{Error: "the first process's ready_port must be a port number", Kind: "invalid", Source: "disk"})
 				return
 			}
 		}
 	}
-	spec, ok := s.resolveNewDraft(w, req.Spec)
+	spec, ok := s.resolveNewDraft(w, "create", req.Spec)
 	if !ok {
 		return
 	}
 	if want := spec.Digest(); req.Digest != want {
-		writeAPIError(w, http.StatusConflict, apiError{
+		e := apiError{
 			Error:  "the digest does not match this policy — the draft changed since the preview",
 			Kind:   "invalid",
 			Source: "disk",
 			Hint:   "preview the policy again and approve what it shows",
-		})
+		}
+		s.recordRefusal(spec.Name, "create", e)
+		writeAPIError(w, http.StatusConflict, e)
 		return
 	}
 	// The boot log is streamed into the job's transcript: a first boot on a
@@ -238,20 +248,29 @@ func (s *Server) handleCreate(w http.ResponseWriter, r *http.Request) {
 // resolveNewDraft decodes, resolves and validates a submitted draft.
 // Everything that can refuse this policy runs HERE, so preview and create
 // refuse identically and neither renders a summary for a start that cannot
-// happen.
-func (s *Server) resolveNewDraft(w http.ResponseWriter, spec session.Spec) (session.Spec, bool) {
+// happen. Each refusal goes into the request memory under verb, so a later
+// assist or compose run can explain "the UI would not let me".
+func (s *Server) resolveNewDraft(w http.ResponseWriter, verb string, spec session.Spec) (session.Spec, bool) {
 	spec.Name = strings.TrimSpace(spec.Name)
+	sessionForLog := spec.Name
+	if sessionForLog == "" {
+		sessionForLog = composeJobKey
+	}
+	refuse := func(status int, e apiError) {
+		s.recordRefusal(sessionForLog, verb, e)
+		writeAPIError(w, status, e)
+	}
 	// The name becomes a directory under the session root, so it is
 	// validated before anything touches the filesystem — the same guard the
 	// `named` wrapper applies to a name that arrives in a path.
 	if err := session.ValidateName(spec.Name); err != nil {
-		writeAPIError(w, http.StatusBadRequest, apiError{Error: err.Error(), Kind: "invalid", Source: "disk"})
+		refuse(http.StatusBadRequest, apiError{Error: err.Error(), Kind: "invalid", Source: "disk"})
 		return session.Spec{}, false
 	}
 	normalizeSpec(&spec)
 	repo, err := resolveRepoDir(spec.RepoDir)
 	if err != nil {
-		writeAPIError(w, http.StatusBadRequest, apiError{
+		refuse(http.StatusBadRequest, apiError{
 			Error:  err.Error(),
 			Kind:   "invalid",
 			Source: "disk",
@@ -263,7 +282,7 @@ func (s *Server) resolveNewDraft(w http.ResponseWriter, spec session.Spec) (sess
 	// Validate canonicalises hosts and capabilities in place and refuses
 	// what no backend here can enforce — wildcards included.
 	if err := spec.Validate(); err != nil {
-		writeAPIError(w, http.StatusBadRequest, apiError{Error: err.Error(), Kind: "invalid", Source: "disk"})
+		refuse(http.StatusBadRequest, apiError{Error: err.Error(), Kind: "invalid", Source: "disk"})
 		return session.Spec{}, false
 	}
 	// A name that already exists is refused rather than reused: attaching to
@@ -271,7 +290,7 @@ func (s *Server) resolveNewDraft(w http.ResponseWriter, spec session.Spec) (sess
 	// is `update` — each with its own approval story, neither of them this.
 	switch _, err := s.ops.Info(spec.Name); {
 	case err == nil:
-		writeAPIError(w, http.StatusConflict, apiError{
+		refuse(http.StatusConflict, apiError{
 			Error:  "a session named \"" + spec.Name + "\" already exists on this machine",
 			Kind:   "invalid",
 			Source: "disk",
@@ -281,7 +300,7 @@ func (s *Server) resolveNewDraft(w http.ResponseWriter, spec session.Spec) (sess
 	case errors.Is(err, os.ErrNotExist):
 		// Free.
 	default:
-		writeAPIError(w, http.StatusInternalServerError, apiError{Error: err.Error(), Kind: "unknown", Source: "disk"})
+		refuse(http.StatusInternalServerError, apiError{Error: err.Error(), Kind: "unknown", Source: "disk"})
 		return session.Spec{}, false
 	}
 	return spec, true
